@@ -16,6 +16,7 @@ frames taking one route from the others (area under the ROC curve).
 
 from __future__ import annotations
 
+import bisect
 import math
 from array import array
 from collections.abc import Iterable, Sequence
@@ -238,6 +239,11 @@ def best_threshold(
 
     Returns (threshold, sensitivity, specificity) for the rule
     "route taken when d < threshold" (shorter) or "d > threshold".
+
+    Candidate cuts are the midpoints between consecutive distinct values, scanned
+    in increasing order; the first cut reaching the maximum wins. Counts come from
+    binary search in the sorted samples, so the cost is O(n log n) rather than
+    O(n^2); the result is identical to counting every value at every cut.
     """
     values = sorted(set(positives) | set(negatives))
     if not values:
@@ -245,13 +251,14 @@ def best_threshold(
     cuts = [(values[k] + values[k + 1]) / 2.0 for k in range(len(values) - 1)] or values
     best = (cuts[0], 0.0, 0.0, -1.0)
     n_pos, n_neg = len(positives), len(negatives)
+    pos, neg = sorted(positives), sorted(negatives)
     for cut in cuts:
         if shorter:
-            sens = sum(1 for v in positives if v < cut) / n_pos
-            spec = sum(1 for v in negatives if v >= cut) / n_neg
+            sens = bisect.bisect_left(pos, cut) / n_pos            # v < cut
+            spec = (n_neg - bisect.bisect_left(neg, cut)) / n_neg  # v >= cut
         else:
-            sens = sum(1 for v in positives if v > cut) / n_pos
-            spec = sum(1 for v in negatives if v <= cut) / n_neg
+            sens = (n_pos - bisect.bisect_right(pos, cut)) / n_pos  # v > cut
+            spec = bisect.bisect_right(neg, cut) / n_neg            # v <= cut
         if sens + spec > best[3]:
             best = (cut, sens, spec, sens + spec)
     return best[0], best[1], best[2]

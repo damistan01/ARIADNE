@@ -802,7 +802,9 @@ function drawDriverShape(coords) {
   if (m.kind === "residue_pair") {
     const k = S.geometry.frames.indexOf(S.selected);
     if (k < 0) return;
-    [ka, kb] = m.closest_atoms[k];
+    const pair = m.closest_atoms[k];   // array, or {position: pair} in a --compact export
+    if (!pair) return;
+    [ka, kb] = pair;
   }
   const ia = V.keyIndex.get(ka), ib = V.keyIndex.get(kb);
   if (ia == null || ib == null) return;

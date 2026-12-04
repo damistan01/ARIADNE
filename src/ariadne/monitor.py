@@ -300,8 +300,12 @@ def start_background(outdir: Path, port: int = 8765, host: str = "127.0.0.1") ->
 
 
 def export_html(outdir: Path, target: Path, frames_spec: str | None = None,
-                max_scene_atoms_radius: float | None = None) -> dict:
-    """Write a self-contained report page; returns a small summary."""
+                max_scene_atoms_radius: float | None = None, compact: bool = False) -> dict:
+    """Write a self-contained report page; returns a small summary.
+
+    With ``compact``, the route-driver data is cut to what the page can show
+    (see ``_compact_geometry``); every view of the page stays the same.
+    """
     data = RunData(outdir)
     state = data.state()
     embed: dict = {"state": state, "scene": None, "coords": {}, "geometry": None}
@@ -336,6 +340,8 @@ def export_html(outdir: Path, target: Path, frames_spec: str | None = None,
                 sub[3 * new:3 * new + 3] = full[3 * old:3 * old + 3]
             embed["coords"][str(f)] = base64.b64encode(sub.tobytes()).decode()
         embed["geometry"] = data.geometry(wait=True)
+        if compact:
+            embed["geometry"] = _compact_geometry(embed["geometry"], frames)
     page = (STATIC_DIR / "index.html").read_text()
     css = (STATIC_DIR / "style.css").read_text()
     js = (STATIC_DIR / "app.js").read_text()
@@ -350,6 +356,35 @@ def export_html(outdir: Path, target: Path, frames_spec: str | None = None,
                         f"<script>\n{js}\n</script>")
     Path(target).write_text(page)
     return {"bytes": len(page.encode()), "frames_3d": len(embed["coords"])}
+
+
+def _compact_geometry(geom: dict, frames_3d: list[int]) -> dict:
+    """Keep only the route-driver data the page can display.
+
+    The page looks measures and their per-frame values up only through the
+    ranking rows of a comparison, so measures that rank in no comparison are
+    dropped. Closest-atom pairs of residue-pair measures are drawn only in the
+    3D view of the selected frame, so they are kept only for frames that have
+    3D coordinates in the export, as a {frame position: [atom, atom]} map.
+    """
+    if not geom or "measures" not in geom:
+        return geom
+    shown = {e["id"] for c in geom["comparisons"] for e in c["ranking"]}
+    in_3d = set(frames_3d)
+    positions = [k for k, f in enumerate(geom["frames"]) if f in in_3d]
+    measures = []
+    for m in geom["measures"]:
+        if m["id"] not in shown:
+            continue
+        m = dict(m)
+        if "closest_atoms" in m:
+            m["closest_atoms"] = {str(k): m["closest_atoms"][k] for k in positions}
+        measures.append(m)
+    out = dict(geom)
+    out["measures"] = measures
+    out["values"] = {k: v for k, v in geom["values"].items() if k in shown}
+    assert shown <= {m["id"] for m in measures}, "a ranked measure is missing"
+    return out
 
 
 def _export_subset(scene, state, radius, data, frames) -> list[int]:
@@ -389,6 +424,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="write a self-contained HTML report instead of serving")
     parser.add_argument("--export-frames", metavar="start:stop:stride",
                         help="frames to include in the export's 3D view (default all)")
+    parser.add_argument("--compact", action="store_true",
+                        help="with --export: keep only the route-driver data the page "
+                             "shows (ranked distances; closest atoms for the 3D frames). "
+                             "Much smaller files for runs with many routes; the page "
+                             "looks the same")
     parser.add_argument("-p", "--prmtop", type=Path, default=None,
                         help="Open in VMD: topology, if the one in run.json has moved")
     parser.add_argument("-y", "--trajectory", type=Path, default=None,
@@ -403,7 +443,8 @@ def main(argv: list[str]) -> int:
               f"directory (no couplings.csv or progress.json yet)", file=sys.stderr)
         return 1
     if args.export:
-        summary = export_html(args.rundir, args.export, args.export_frames)
+        summary = export_html(args.rundir, args.export, args.export_frames,
+                              compact=args.compact)
         print(f"Wrote {args.export} ({summary['bytes'] / 1e6:.1f} MB, "
               f"3D for {summary['frames_3d']} frame(s))")
         return 0
