@@ -142,6 +142,7 @@ def render_viewparams(
     params: viewconfig.ViewParams,
     export: bool,
     from_export: bool,
+    listen: int = 0,
 ) -> str:
     lines = [
         f"set VIEW_RUNDIR {{{run.rundir.resolve()}}}",
@@ -162,6 +163,7 @@ def render_viewparams(
         f"set VIEW_CLIP_FRONT {1 if params.view_clip_front else 0}",
         f"set VIEW_EXPORT {1 if export else 0}",
         f"set VIEW_FROMEXPORT {1 if from_export else 0}",
+        f"set VIEW_LISTEN {int(listen)}",
     ]
     for frame in frames:
         lines.append(
@@ -256,6 +258,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="run headless: validate and export, display nothing")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate and write viewparams.tcl; start no VMD")
+    parser.add_argument("--frames-file", type=Path, default=None,
+                        help="render exactly the computed frames listed in this "
+                             "file (whitespace-separated); used by ariadne monitor")
+    parser.add_argument("--listen", type=int, default=0, metavar="PORT",
+                        help="accept remote-control commands (goto FRAME) on "
+                             "127.0.0.1:PORT; used by ariadne monitor")
     return parser
 
 
@@ -268,7 +276,9 @@ def main(argv: list[str]) -> int:
     args = build_arg_parser().parse_args(argv)
 
     try:
-        run = discover_run(args.rundir, require_raw=not args.from_export)
+        # The raw-file check runs after -p/-y are applied, so they can rescue
+        # a run whose inputs have moved.
+        run = discover_run(args.rundir, require_raw=False)
     except ViewError as exc:
         return _fail(str(exc))
 
@@ -276,12 +286,24 @@ def main(argv: list[str]) -> int:
         run = RunInfo(**{**run.__dict__, "prmtop": args.prmtop})
     if args.trajectory is not None:
         run = RunInfo(**{**run.__dict__, "trajectory": args.trajectory})
+    if not args.from_export:
+        for label, path, flag in (("topology", run.prmtop, "-p"),
+                                  ("trajectory", run.trajectory, "-y")):
+            if not Path(path).exists():
+                return _fail(f"{label} not found: {path}\n"
+                             f"pass {flag} to override, or use --from-export")
 
     try:
         params = viewconfig.parse_view_params(run.input_text)
-        spec = args.frames if args.frames is not None else params.view_frames
-        frames, missing = viewconfig.resolve_view_frames(spec, run.computed_frames)
-    except ConfigError as exc:
+        if args.frames_file is not None:
+            wanted = [int(tok) for tok in args.frames_file.read_text().split()]
+            computed = set(run.computed_frames)
+            frames = [f for f in wanted if f in computed]
+            missing = [f for f in wanted if f not in computed]
+        else:
+            spec = args.frames if args.frames is not None else params.view_frames
+            frames, missing = viewconfig.resolve_view_frames(spec, run.computed_frames)
+    except (ConfigError, OSError, ValueError) as exc:
         return _fail(str(exc))
 
     if missing:
@@ -310,7 +332,8 @@ def main(argv: list[str]) -> int:
 
     viewparams = run.rundir / "viewparams.tcl"
     viewparams.write_text(
-        render_viewparams(run, frames, grouped, params, args.export, args.from_export)
+        render_viewparams(run, frames, grouped, params, args.export, args.from_export,
+                          args.listen)
     )
     print(f"Rendering {len(frames)} frame(s); wrote {viewparams}")
 

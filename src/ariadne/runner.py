@@ -59,6 +59,7 @@ def write_params_tcl(
     chunk: Chunk,
     params: PathwaysParams,
     include_water: bool,
+    coords: bool = True,
 ) -> Path:
     """Generate the Tcl file the worker sources.
 
@@ -77,6 +78,7 @@ def write_params_tcl(
         f"set PT_ACCEPTOR {{{params.acceptor}}}\n"
         f"set PT_BRIDGE {{{params.effective_bridge(include_water)}}}\n"
         f"set PT_PARGS [list {plugin_args}]\n"
+        f"set PT_COORDS {1 if coords else 0}\n"
     )
     target = Path(chunkdir) / "params.tcl"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -113,12 +115,15 @@ def run_chunks(
     include_water: bool,
     worker_tcl: Path,
     on_chunk_done: Callable[[WorkerResult], None] | None = None,
+    on_tick: Callable[[], None] | None = None,
+    coords: bool = True,
 ) -> list[WorkerResult]:
     """Run every chunk concurrently and wait for all of them.
 
     Processes are polled rather than waited on in order, so `on_chunk_done`
     fires as soon as each chunk finishes and the caller can flush partial
-    output promptly.
+    output promptly. `on_tick` fires on every poll, so a caller can pick up
+    each frame as the workers finish it rather than waiting for a chunk.
     """
     scratch = Path(scratch)
     env = worker_env()
@@ -127,7 +132,7 @@ def run_chunks(
     for chunk in chunks:
         chunkdir = scratch / f"chunk{chunk.index:02d}"
         chunkdir.mkdir(parents=True, exist_ok=True)
-        write_params_tcl(chunkdir, prmtop, traj, chunk, params, include_water)
+        write_params_tcl(chunkdir, prmtop, traj, chunk, params, include_water, coords)
         log = open(chunkdir / "worker.log", "w")
         try:
             proc = subprocess.Popen(
@@ -163,6 +168,8 @@ def run_chunks(
                 if on_chunk_done is not None:
                     on_chunk_done(result)
             pending = still_running
+            if on_tick is not None:
+                on_tick()
             if pending:
                 time.sleep(_POLL_SECONDS)
     except KeyboardInterrupt:

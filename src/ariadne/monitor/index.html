@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARIADNE monitor</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">ARIADNE <span>monitor</span></div>
+  <div id="runname" class="runname"></div>
+  <div id="status" class="pill">loading</div>
+  <div class="progresswrap">
+    <div class="progressbar"><div id="bar-ok"></div><div id="bar-nopath"></div><div id="bar-err"></div></div>
+    <div id="progresstext" class="small"></div>
+  </div>
+  <div id="workers" class="small workers"></div>
+</header>
+
+<main>
+  <section class="card wide" id="strip-card">
+    <div class="cardhead">
+      <h2>Frames</h2>
+      <div class="hint">Each column is one trajectory frame. Grey is still to compute, a triangle marks frames running now. Click a frame to select it; ←/→ step through computed frames; space plays.</div>
+      <div class="controls">
+        <label>colour by
+          <select id="strip-colour"><option value="route">route</option><option value="coupling">log₁₀ T_DA</option></select>
+        </label>
+        <button id="prev" title="previous computed frame (←)">◀</button>
+        <button id="play" title="play computed frames in time order (space)">▶</button>
+        <button id="next" title="next computed frame (→)">▶︎|</button>
+      </div>
+    </div>
+    <canvas id="strip" height="64"></canvas>
+    <div id="frameinfo" class="frameinfo"></div>
+  </section>
+
+  <section class="card graph-card" id="graph-card">
+    <div class="cardhead">
+      <h2>Pathway graph</h2>
+      <div class="controls">
+        <div class="seg" id="mode">
+          <button data-v="frame" class="on">Selected frame</button><button data-v="super">Superimposed</button>
+        </div>
+        <div class="seg" id="level">
+          <button data-v="atom" class="on">Atoms</button><button data-v="residue">Residues</button>
+        </div>
+        <label title="Superimposed: count every frame equally, or weight each frame by T_DA², its share of the rate">weight
+          <select id="weight"><option value="frames">frames</option><option value="t2">T_DA²</option></select>
+        </label>
+      </div>
+    </div>
+    <div id="filterinfo" class="filterinfo"></div>
+    <div class="graphwrap"><svg id="graph"></svg></div>
+    <div class="legend" id="graph-legend"></div>
+  </section>
+
+  <section class="card view-card" id="view-card">
+    <div class="cardhead">
+      <h2>3D</h2>
+      <div class="controls">
+        <label><input type="checkbox" id="ghost"> all paths (sampled)</label>
+        <button id="recenter" title="re-centre on the path">centre</button>
+        <button id="vmd" title="open this frame in VMD">Open in VMD</button>
+        <label id="vmdfollow-wrap" title="keep VMD on the selected frame"><input type="checkbox" id="vmdfollow" checked> follow</label>
+      </div>
+    </div>
+    <div id="viewer"><div id="viewer-msg" class="viewer-msg"></div></div>
+    <div id="viewer-note" class="small"></div>
+    <div id="vmdmsg" class="small"></div>
+  </section>
+
+  <section class="card" id="coupling-card">
+    <div class="cardhead">
+      <h2>Coupling over time</h2>
+      <div class="hint">Drag across the plot to restrict the superimposed graph and routes to a time window; double-click to clear.</div>
+    </div>
+    <svg id="coupling"></svg>
+  </section>
+
+  <section class="card" id="routes-card">
+    <div class="cardhead">
+      <h2>Routes</h2>
+      <div class="hint">A route is the sequence of residues a path visits. Click one to highlight it and restrict the graph to its frames.</div>
+    </div>
+    <div id="routes"></div>
+    <canvas id="route-raster" height="10"></canvas>
+  </section>
+
+  <section class="card wide" id="drivers-card">
+    <div class="cardhead">
+      <h2>Route switch drivers</h2>
+      <div class="controls"><select id="comparison"></select></div>
+    </div>
+    <div id="drivers-note" class="hint"></div>
+    <div class="drivers">
+      <div id="drivers-table"></div>
+      <div><svg id="driver-plot"></svg><div id="driver-caption" class="small"></div></div>
+    </div>
+  </section>
+</main>
+<div id="tooltip" class="tooltip"></div>
+<script src="/static/ngl.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

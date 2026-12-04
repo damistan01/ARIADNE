@@ -158,6 +158,58 @@ proc export_scene { molid } {
     close $fh
 }
 
+# ---------------------------------------------------------------- remote control
+
+# `ariadne monitor` drives this window through a line-based socket on
+# 127.0.0.1: "goto <trajectory frame>" shows that frame, "frames" lists the
+# loaded trajectory frames, "snapshot <file>" renders the display to a file,
+# "quit" closes VMD. VMD's display loop services Tcl events, so the socket
+# answers while the window is interactive.
+proc _listen_accept { molid chan addr port } {
+    if { $addr ne "127.0.0.1" } { close $chan; return }
+    fconfigure $chan -buffering line -blocking 0
+    fileevent $chan readable [list _listen_read $molid $chan]
+}
+
+proc _listen_read { molid chan } {
+    global VIEW_FRAMES
+    if { [eof $chan] || [catch { gets $chan line } n] || $n < 0 } {
+        if { [eof $chan] } { close $chan }
+        return
+    }
+    set cmd [lindex $line 0]
+    set arg [lindex $line 1]
+    switch -- $cmd {
+        goto {
+            set i [lsearch -exact $VIEW_FRAMES $arg]
+            if { $i < 0 } {
+                puts $chan "missing $arg"
+            } else {
+                animate goto $i
+                display update
+                puts $chan "ok $arg $i"
+            }
+        }
+        frames   { puts $chan "frames $VIEW_FRAMES" }
+        snapshot {
+            display update
+            render snapshot $arg
+            puts $chan "ok snapshot"
+        }
+        ping     { puts $chan "pong" }
+        quit     { puts $chan "bye"; close $chan; quit }
+        default  { puts $chan "error unknown command" }
+    }
+}
+
+proc start_listener { molid port } {
+    if { [catch { socket -server [list _listen_accept $molid] -myaddr 127.0.0.1 $port } err] } {
+        puts "VIEW) WARNING: cannot listen on port $port: $err"
+        return
+    }
+    puts "VIEW) Listening for ariadne monitor on 127.0.0.1:$port"
+}
+
 # ---------------------------------------------------------------- main
 
 set molid [load_scene]
@@ -481,6 +533,10 @@ if { [info exists env(DISPLAY)] } {
     animate goto 0
     animate style Loop
     animate speed 0.4
+
+    if { [info exists VIEW_LISTEN] && $VIEW_LISTEN > 0 } {
+        start_listener $molid $VIEW_LISTEN
+    }
 
     puts "VIEW) Interactive."
     puts "VIEW)   Scrub frames:  drag the slider in the VMD Main window"

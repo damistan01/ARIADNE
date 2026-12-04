@@ -83,8 +83,8 @@ ariadne -i tutorial/pathways.in \
 ```
 
 ARIADNE computes one real frame before starting the other workers, so a bad
-selection fails in seconds rather than after four processes have each loaded a
-trajectory slice. That probe also prints a measured ETA.
+selection fails in seconds rather than after four processes have each started
+up. That probe also prints a measured ETA.
 
 Use `-n 4` even on a bigger machine. `pathcore` is single-threaded, so this is
 not CPU oversubscription — it is memory contention, and past four workers it
@@ -217,6 +217,15 @@ ariadne -i tutorial/pathways.in \
 `--resume` keeps the ten frames you already computed instead of redoing them.
 It also protects you if the run is interrupted: re-issue the same command and
 it picks up where it stopped.
+
+For a long run, add `--monitor` and open the address it prints
+(`http://127.0.0.1:8765/`) in a browser. Frames are computed coarse to fine
+(0, 100, 200, … first, then the points in between), so within the first few
+minutes the dashboard already shows coupling and routes spread across the
+whole trajectory. Click any computed frame to see its path in 3D, or switch
+the pathway graph to *Superimposed* to see every route at once. `ariadne
+monitor tutorial_run/` opens the same dashboard on a finished run. See
+[Live monitor](../README.md#live-monitor).
 
 Before launching something that runs overnight, two things worth deciding:
 

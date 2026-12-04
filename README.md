@@ -249,12 +249,22 @@ ariadne -i tutorial/pathways.in \
 ```
 
 ARIADNE runs one real frame before fanning out, so a bad selection or a missing
-`pathcore` fails in seconds rather than after eight processes have each loaded
-a trajectory slice. That probe also prints a measured ETA — read it before
+`pathcore` fails in seconds rather than after eight processes have each started
+up. That probe also prints a measured ETA — read it before
 walking away, because a full trajectory can take hours (see
 [Measured performance](#measured-performance)).
 
 If a run is interrupted, `--resume` picks it up where it stopped.
+
+Frames are computed coarse to fine, not first to last: with `--frames 0:99`
+ARIADNE does 0, 10, 20, … 99 first, then 5, 15, 25, …, then the quarter
+points, and so on. Whenever you look, the finished frames are spread evenly
+over the trajectory, so an early `summary.txt` already describes the whole
+simulation. `order = linear` in the input file (or `--order linear`) restores
+the old first-to-last order.
+
+Add `--monitor` to watch the run in your browser while it computes; see
+[Live monitor](#live-monitor).
 
 ### Step 3 — read the output
 
@@ -299,7 +309,7 @@ structure represents the system.
 | `path_rank` | 0 is the dominant path, 1 the next best, … |
 | `t_da` | coupling of *that* path |
 | `step` | position along the path, starting at the donor |
-| `atom_index` | 0-based index into the full topology |
+| `atom_index` | 0-based index into the pruned subsystem the plugin builds for that run (donor, acceptor and bridge, with water removed unless `--water`), not into the full topology. Use `segid`, `resid` and `atom_name` to find the atom in your own structure |
 | `resid`, `resname`, `atom_name`, `segid` | which atom it is |
 | `bond_type` | `covalent`, `hbond` or `through_space` |
 
@@ -333,8 +343,22 @@ ariadne -i INPUT -p TOPOLOGY -y TRAJECTORY -o OUTDIR [options]
 | `-n` | parallel workers (default: min(8, cores)) |
 | `--water` | keep water in the bridge selection |
 | `--resume` | continue an interrupted run, or widen the frame range of a completed one — frames already computed are kept, not recomputed |
+| `--order halving\|linear` | frame order; overrides the `order` key (default `halving`, coarse to fine) |
+| `--monitor [PORT]` | serve the live dashboard while the run computes (default port 8765) |
+| `--no-coords` | do not keep per-frame coordinates in `coords/` (no 3D view or route geometry in the monitor) |
+| `--checkpoint MINUTES` | if OUTDIR is inside a git checkout, commit and push the results every MINUTES; see [Long runs](#long-runs-checkpoints-and-resuming) |
+| `--checkpoint-no-push` | with `--checkpoint`, commit only |
 | `--keep-raw` | keep the scratch directory |
 | `--dry-run` | preflight and plan only |
+
+Other subcommands:
+
+| Command | What it does |
+| --- | --- |
+| `ariadne view OUTDIR` | open the run in VMD ([Viewing pathways in 3D](#viewing-pathways-in-3d)) |
+| `ariadne monitor OUTDIR` | browser dashboard for a running or finished run ([Live monitor](#live-monitor)) |
+| `ariadne monitor OUTDIR --export report.html` | write the dashboard as one self-contained HTML file |
+| `ariadne coords OUTDIR` | store per-frame coordinates for a run made without them |
 
 Exit codes: 0 success, 1 usage or config error, 2 preflight failure,
 3 one or more workers failed.
@@ -361,12 +385,16 @@ This needs a graphical display. Under WSL2, current Windows builds provide one
 | `--from-export` | load `view/`, so the topology and the 2.1 GB trajectory need not be present. The render selection must match the one the bundle was exported with; `view/frames.txt` records it and a mismatch is refused |
 | `--frames` | override `view_frames` for this invocation |
 | `--text` | run headless: validate and export, display nothing |
+| `-p`, `-y` | topology and trajectory, if they have moved since the run |
+| `--frames-file FILE` | render the frames listed in FILE (whitespace-separated) |
+| `--listen PORT` | accept commands on 127.0.0.1:PORT (`goto <frame>`, `snapshot <file>`, `quit`); used by the monitor's *Open in VMD* button |
 
 Presentation is configured in the same input file as the physics:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `frames` | all | which frames to **compute**; `--frames` overrides it |
+| `order` | `halving` | order in which frames are computed: `halving` (coarse to fine) or `linear`; `--order` overrides it |
 | `view_frames` | all computed | which computed frames to render; an open-ended stop (`0:`) means the last computed frame |
 | `view_radius` | 0.3 | cylinder radius of the dominant path, in Å |
 | `view_ranks` | `all` | `0` for the dominant path only, `all` to draw lower ranks faintly |
@@ -414,6 +442,115 @@ re-align it with the new viewing direction.
 
 Presentation keys are recorded in `run.json` but excluded from the `--resume`
 guard, so changing a radius never blocks resuming a long run.
+
+---
+
+## Live monitor
+
+```bash
+ariadne -i pathways.in -p system.prmtop -y system_md.nc -o pathways_WT/ -n 4 --monitor
+```
+
+prints `Monitor: http://127.0.0.1:8765/`. Open it in a browser. The page
+refreshes itself every two seconds. For a run that is already going, or one
+that has finished, start the dashboard on its own:
+
+```bash
+ariadne monitor pathways_WT/
+```
+
+Nothing in it needs a network connection or a build step; it is a small
+server built into ARIADNE plus one page. On Windows with the calculation in
+WSL2, open the same address in a Windows browser. For a run on a remote
+machine, forward the port first: `ssh -L 8765:localhost:8765 host`.
+
+What the page shows:
+
+- **Progress**: frames done, failed and running, effective seconds per frame,
+  ETA. The frame strip has one column per trajectory frame. Grey frames are
+  still to come and a triangle marks the frames being computed now, so you
+  can watch the coarse-to-fine order fill in. Click a frame to select it.
+  ← and → step through computed frames and space plays them.
+- **Pathway graph**: an abstract map of every atom any path has visited.
+  Residues are boxes, the donor is on the left and the acceptor on the right,
+  and each route has its own lane. *Selected frame* draws one frame's path
+  on that map. *Superimposed* overlays all computed frames: the more frames
+  use a jump, the darker and thicker it is drawn. Nothing is fitted to the
+  coordinates of any one frame. Weight by frame count, or by T_DA² (each
+  frame's share of the rate). Line style gives the step type (covalent solid,
+  H-bond dashed, through-space dotted). *Residues* collapses each residue to a
+  single node.
+- **Coupling over time**: log10 T_DA against time, coloured by route. Drag to
+  restrict the superimposed graph and the route table to a time window.
+- **Routes**: a route is the sequence of residues a path visits. The table
+  counts them, and the strip beneath shows when each route is in use, so
+  switching episodes stand out. Click a route to restrict the graph to it.
+- **3D**: the selected frame in a WebGL viewer, with the path drawn in the
+  `view_color_*` colours over the protein within `view_context_radius`.
+  Frames are superposed on the donor and acceptor residues so the view does
+  not jump around. *All paths* adds a faint overlay of a sample of other
+  frames' paths. *Open in VMD* starts a real VMD window on the same frame and
+  keeps it in step with the selection. That needs VMD and a display on the
+  machine running the monitor; pass `-p`/`-y` to `ariadne monitor` if the
+  inputs have moved.
+- **Route switch drivers**: which distances change when the path changes
+  route. For every frequent route, and every pair of the top routes, ARIADNE
+  measures each jump any path has made and the closest approach of every
+  pair of path residues, in every frame. It then ranks the distances by how
+  cleanly they separate the frames on that route from the rest (AUC), with
+  the threshold that does it best. Frames of a trajectory are correlated in
+  time, so read the AUC as a description of this run, not a significance
+  test.
+
+The 3D view and the drivers need coordinates. A run keeps the coordinates of
+the atoms the plugin sees in `coords/` (about 180 kB per frame for a 15,000
+atom subsystem; `--no-coords` skips it). For a run made without them:
+
+```bash
+ariadne coords pathways_WT/ -p system.prmtop -y system_md.nc
+```
+
+This stores whole residues within 10 Å of every atom any path visited, and
+it takes seconds for a thousand frames.
+
+To share a finished run, write the dashboard to one file:
+
+```bash
+ariadne monitor pathways_WT/ --export report.html --export-frames 0:999:2
+```
+
+It opens offline by double-click on any machine. Every frame is in the plots;
+`--export-frames` limits which ones carry 3D coordinates, to keep the file
+small (12 MB for 500 frames of 1KBI). A frame without them shows the nearest
+one that has them, and says so.
+
+---
+
+## Long runs: checkpoints and resuming
+
+A run of 1000 frames takes hours. If the machine it runs on can disappear
+under it, a cloud container reclaimed when idle for example, point `-o`
+into a git checkout and add `--checkpoint`:
+
+```bash
+ariadne -i pathways.in -p system.prmtop -y system_md.nc \
+    -o ~/pathways-calculations/results/2026-12-04/WT -n 4 --checkpoint 15
+```
+
+Every 15 minutes ARIADNE commits `couplings.csv`, `paths.csv`, `summary.txt`,
+`run.json`, `progress.json` and a copy of the input file as `pathways.in`, and
+pushes them to the checked-out branch. It names those files explicitly and
+never runs `git add -A`, so the trajectory, `scratch/` and `coords/` cannot be
+committed by accident. Ctrl-C or a `kill` writes a final checkpoint before
+exiting. A hard kill loses only what was computed since the last
+checkpoint. A failed push is reported and retried at the next checkpoint; it
+never stops the calculation.
+
+To carry on in a fresh machine, clone the branch, fetch the topology and
+trajectory again, and rerun the same command with `--resume`. Only the
+missing frames are computed, still coarse to fine. `coords/` is not
+checkpointed (it is large and can be regenerated): run `ariadne coords`
+afterwards if you want the 3D view.
 
 ---
 
