@@ -358,6 +358,7 @@ Other subcommands:
 | `ariadne view OUTDIR` | open the run in VMD ([Viewing pathways in 3D](#viewing-pathways-in-3d)) |
 | `ariadne monitor OUTDIR` | browser dashboard for a running or finished run ([Live monitor](#live-monitor)) |
 | `ariadne monitor OUTDIR --export report.html` | write the dashboard as one self-contained HTML file |
+| `ariadne monitor OUTDIR --export report.html --compact` | the same, keeping only the route-driver data the page shows; for runs with many routes this cuts the file several-fold (92 MB to 11 MB on a 1,000-frame, 226-route run) |
 | `ariadne coords OUTDIR` | store per-frame coordinates for a run made without them |
 
 Exit codes: 0 success, 1 usage or config error, 2 preflight failure,
