@@ -46,14 +46,12 @@ proc write_da_indices { pdb outfile dstr astr } {
 
 package require pathways
 
-# Slice covering exactly the frames this worker owns.
-set first [lindex $PT_FRAMES 0]
-set last  [lindex $PT_FRAMES end]
-
+# Frames are loaded one at a time, so PT_FRAMES may come in any order (the
+# coarse-to-fine halving order deals them out of sequence) and a worker holds
+# a single frame in memory however far apart its frames are.
 mol new $PT_PRMTOP type parm7 waitfor all
 set molid [molinfo top]
-mol addfile $PT_NC type netcdf first $first last $last waitfor all molid $molid
-puts "WORKER) Loaded frames $first-$last ([molinfo $molid get numframes] in memory)"
+puts "WORKER) [llength $PT_FRAMES] frame(s) to compute, loaded one at a time"
 
 # With withh = 0 the plugin converts its hydrogen-bond list through selection
 # strings of the form "segid $s and resid $r and name $n" (pathways.tcl:796,
@@ -64,25 +62,57 @@ puts "WORKER) Loaded frames $first-$last ([molinfo $molid get numframes] in memo
 # wherever segid is empty (pathways.tcl:470-502). Applied only when segids are
 # actually missing, so systems that already define them are left untouched.
 # This relabels atoms; it does not touch coordinates, bonds or parameters.
-set segsel [atomselect $molid all]
-set seglist [lsort -unique [$segsel get segid]]
-$segsel delete
-if { [lsearch -exact $seglist ""] >= 0 } {
-    puts "WORKER) Empty segids present; applying setseg (chain -> segid)"
-    setseg $molid
+# It runs once, after the first frame is loaded, and persists across frames.
+proc apply_setseg { molid } {
     set segsel [atomselect $molid all]
-    puts "WORKER) segids now: [lsort -unique [$segsel get segid]]"
+    set seglist [lsort -unique [$segsel get segid]]
     $segsel delete
+    if { [lsearch -exact $seglist ""] >= 0 } {
+        puts "WORKER) Empty segids present; applying setseg (chain -> segid)"
+        setseg $molid
+        set segsel [atomselect $molid all]
+        puts "WORKER) segids now: [lsort -unique [$segsel get segid]]"
+        $segsel delete
+    }
+}
+
+# Write the coordinates of every atom in the plugin's pruned PDB as float32
+# little-endian x y z triples. Atom order is the PDB's, which is the order
+# atom_index counts in, so Python can draw and measure paths per frame.
+proc write_pruned_xyz { pdb outfile } {
+    set in [open $pdb "r"]
+    set values {}
+    while { [gets $in line] >= 0 } {
+        if { [string match "ATOM*" $line] || [string match "HETATM*" $line] } {
+            lappend values [string trim [string range $line 30 37]] \
+                           [string trim [string range $line 38 45]] \
+                           [string trim [string range $line 46 53]]
+        }
+    }
+    close $in
+    set tmp "${outfile}.tmp"
+    set out [open $tmp "w"]
+    fconfigure $out -translation binary
+    puts -nonewline $out [binary format "r*" $values]
+    close $out
+    file rename -force $tmp $outfile
 }
 
 set tsv [open [file join $chunkdir "frames.tsv"] "a"]
 set wrote_ref 0
+set segset 0
 
 foreach frame $PT_FRAMES {
 
-    set local [expr {$frame - $first}]
     set prefix [file join $chunkdir [format "f%06d" $frame]]
     set t0 [clock milliseconds]
+
+    animate delete all $molid
+    mol addfile $PT_NC type netcdf first $frame last $frame waitfor all molid $molid
+    if { !$segset } {
+        apply_setseg $molid
+        set segset 1
+    }
 
     set status "ok"
     if { [catch {
@@ -91,7 +121,7 @@ foreach frame $PT_FRAMES {
             "-a" $PT_ACCEPTOR \
             "-b" $PT_BRIDGE \
             "-mol" $molid \
-            "-frame" $local \
+            "-frame" 0 \
             "-o" $prefix \
             "-debug" "1" \
             "-rnd" "none"] $PT_PARGS
@@ -124,7 +154,13 @@ foreach frame $PT_FRAMES {
         set wrote_ref 1
     }
 
-    # Discard the bulky per-frame artifacts; keep 1.out and .hb.
+    if { $PT_COORDS && $status eq "ok" && [file exists "${prefix}.pdb"] } {
+        if { [catch { write_pruned_xyz "${prefix}.pdb" "${prefix}.xyz" } err] } {
+            puts "WORKER) WARNING: could not write coordinates for frame $frame: $err"
+        }
+    }
+
+    # Discard the bulky per-frame artifacts; keep 1.out, .hb and .xyz.
     foreach ext {".pdb" ".psf" ".cb" "2.out"} {
         file delete -force "${prefix}${ext}"
     }

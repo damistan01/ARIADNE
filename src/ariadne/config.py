@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-__all__ = ["ConfigError", "PathwaysParams", "parse_config", "parse_frames_key", "load_config"]
+__all__ = ["ConfigError", "PathwaysParams", "parse_config", "parse_frames_key", "parse_order_key", "load_config"]
 
 
 class ConfigError(ValueError):
@@ -37,7 +37,7 @@ _NUMERIC_KEYS: dict[str, tuple[type, str]] = {
 
 # Keys that live in the same input file but are parsed elsewhere.
 # parse_config must tolerate them rather than reject them as unknown.
-_RUN_KEYS = frozenset({"frames"})
+_RUN_KEYS = frozenset({"frames", "order"})
 _VIEW_KEYS = frozenset({
     "view_frames",
     "view_radius",
@@ -157,17 +157,39 @@ def load_config(path: Path) -> PathwaysParams:
     return parse_config(text)
 
 
+def _run_key(text: str, wanted: str) -> str | None:
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip().lower() == wanted:
+            return value.strip()
+    return None
+
+
 def parse_frames_key(text: str) -> str | None:
     """Read the `frames` key, which selects which frames to compute.
 
     Kept out of PathwaysParams deliberately: --resume compares parameters, and
     extending a frame range must not be treated as a conflicting run.
     """
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        if key.strip().lower() == "frames":
-            return value.strip()
-    return None
+    return _run_key(text, "frames")
+
+
+_ORDERS = ("halving", "linear")
+
+
+def parse_order_key(text: str) -> str:
+    """Read the `order` key: `halving` (default, coarse-to-fine) or `linear`.
+
+    Like `frames`, kept out of PathwaysParams: the order in which frames are
+    computed never changes their results, so it must not block --resume.
+    """
+    value = _run_key(text, "order")
+    if value is None or value == "":
+        return "halving"
+    value = value.lower()
+    if value not in _ORDERS:
+        raise ConfigError(f"order must be one of {', '.join(_ORDERS)}, got {value!r}")
+    return value

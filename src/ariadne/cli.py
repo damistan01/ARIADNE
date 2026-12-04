@@ -8,13 +8,14 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 from . import config as config_mod
-from . import ncmeta, parse, plan, runner, writer
+from . import checkpoint, live, ncmeta, parse, plan, runner, writer
 from . import view as view_module
 
 WORKER_TCL = Path(__file__).resolve().parent / "worker.tcl"
@@ -51,6 +52,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="keep the scratch directory after completion")
     parser.add_argument("--dry-run", action="store_true",
                         help="preflight and plan only; start no workers")
+    parser.add_argument("--order", choices=plan.ORDERS, default=None,
+                        help="frame order: halving (coarse-to-fine, default) or "
+                             "linear; overrides the `order` key in the input file")
+    parser.add_argument("--no-coords", action="store_true",
+                        help="do not keep per-frame coordinates of the pruned "
+                             "subsystem (used by the 3D view and geometry)")
+    parser.add_argument("--checkpoint", type=float, metavar="MINUTES", default=None,
+                        help="commit (and push) the output files to the git "
+                             "checkout holding OUTDIR every MINUTES")
+    parser.add_argument("--checkpoint-no-push", action="store_true",
+                        help="with --checkpoint, commit locally but do not push")
+    parser.add_argument("--monitor", nargs="?", type=int, const=8765, default=None,
+                        metavar="PORT",
+                        help="serve the live dashboard on 127.0.0.1:PORT "
+                             "(default 8765) while the run goes")
     return parser
 
 
@@ -81,83 +97,31 @@ def _vmd_version() -> str:
     return "unknown"
 
 
-def _read_da_indices(path: Path) -> tuple[set[int], set[int]]:
-    """Read ref.da: 1-based donor indices on line 1, acceptor on line 2."""
-    lines = path.read_text().splitlines()
-    donor = {int(tok) - 1 for tok in lines[0].split()} if len(lines) > 0 else set()
-    acceptor = {int(tok) - 1 for tok in lines[1].split()} if len(lines) > 1 else set()
-    return donor, acceptor
-
-
-def collect_results(
-    scratch: Path,
-    chunks,
-    meta: ncmeta.TrajectoryMeta,
-    donor_indices: set[int],
-    acceptor_indices: set[int],
-    atoms,
-    covalent,
-) -> list[parse.FrameRecord]:
-    """Parse every chunk's artifacts into FrameRecords."""
-    records: list[parse.FrameRecord] = []
-    for chunk in chunks:
-        chunkdir = Path(scratch) / f"chunk{chunk.index:02d}"
-        frame_rows = runner.read_frames_tsv(chunkdir)
-        for frame in chunk.frames:
-            if frame not in frame_rows:
-                continue
-            n_atoms_pruned, status, _elapsed = frame_rows[frame]
-            time_ps = meta.times[frame] if frame < len(meta.times) else None
-            if status != "ok":
-                records.append(parse.FrameRecord(
-                    frame=frame, time_ps=time_ps, status=parse.STATUS_ERROR,
-                    t_da=None, n_atoms_pruned=n_atoms_pruned,
-                    message="worker reported an error; see worker.log",
-                ))
-                continue
-            if n_atoms_pruned != len(atoms):
-                raise parse.ParseError(
-                    f"frame {frame}: the pruned subsystem has {n_atoms_pruned} atoms "
-                    f"but the reference has {len(atoms)}. The bridge selection is not "
-                    f"frame-invariant, so atom indices cannot be compared across "
-                    f"frames. Use a bridge selection that does not depend on distance."
-                )
-            out_file = chunkdir / f"f{frame:06d}1.out"
-            hb_file = chunkdir / f"f{frame:06d}.hb"
-            out_text = out_file.read_text() if out_file.exists() else ""
-            hbonds = parse.read_bond_pairs(hb_file) if hb_file.exists() else frozenset()
-            try:
-                records.append(parse.build_frame_record(
-                    frame=frame, time_ps=time_ps, out_text=out_text, atoms=atoms,
-                    covalent=covalent, hbonds=hbonds,
-                    donor_indices=donor_indices, acceptor_indices=acceptor_indices,
-                    n_atoms_pruned=n_atoms_pruned,
-                ))
-            except parse.ParseError as exc:
-                records.append(parse.FrameRecord(
-                    frame=frame, time_ps=time_ps, status=parse.STATUS_ERROR,
-                    t_da=None, n_atoms_pruned=n_atoms_pruned, message=str(exc),
-                ))
-    return records
-
-
 def main(argv: list[str] | None = None) -> int:
     # Dispatch subcommands by inspecting argv rather than converting to argparse
     # subparsers, which would change the existing `ariadne -i ... -o ...` form.
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "view":
         return view_module.main(argv[1:])
+    if argv and argv[0] == "monitor":
+        from . import monitor as monitor_module
+        return monitor_module.main(argv[1:])
+    if argv and argv[0] == "coords":
+        from . import coords as coords_module
+        return coords_module.main(argv[1:])
 
     args = build_arg_parser().parse_args(argv)
 
     # --- configuration -----------------------------------------------------
     try:
         params = config_mod.load_config(args.input)
+        input_text = args.input.read_text()
         # The input file supplies the default frame selection so that one file
         # can describe a whole study; --frames on the command line overrides it.
         frames_spec = args.frames
         if frames_spec is None:
-            frames_spec = config_mod.parse_frames_key(args.input.read_text())
+            frames_spec = config_mod.parse_frames_key(input_text)
+        order_name = args.order or config_mod.parse_order_key(input_text)
     except (config_mod.ConfigError, OSError) as exc:
         return _fail(str(exc), EXIT_USAGE)
 
@@ -207,8 +171,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         selected = plan.parse_frame_spec(frames_spec, meta.n_frames)
+        ordered = plan.order_frames(selected, order_name)
         statuses = writer.read_completed_statuses(couplings_csv) if args.resume else {}
-        todo = plan.remaining_frames(selected, statuses)
+        todo = plan.remaining_frames(ordered, statuses)
     except plan.PlanError as exc:
         return _fail(str(exc), EXIT_USAGE)
 
@@ -230,116 +195,181 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     print(f"Trajectory: {meta.n_frames} frames, {meta.n_atoms} atoms")
-    print(f"Selected:   {len(selected)} frames; {len(todo)} still to compute")
+    print(f"Selected:   {len(selected)} frames; {len(todo)} still to compute "
+          f"({order_name} order)")
 
-    # The probe frame is the lowest-numbered frame still to compute.
+    # The probe frame is the first frame of the computing order: with the
+    # halving order, the start of the selection.
     probe_frame, rest = todo[0], todo[1:]
-    outdir.mkdir(parents=True, exist_ok=True)
     scratch = outdir / "scratch"
 
     try:
-        probe_chunks = plan.split_chunks([probe_frame], 1)
-        rest_chunks = plan.split_chunks(rest, args.workers)
+        probe_chunks = plan.deal_chunks([probe_frame], 1)
+        rest_chunks = plan.deal_chunks(rest, args.workers)
     except plan.PlanError as exc:
         return _fail(str(exc), EXIT_USAGE)
 
     if args.dry_run:
         print(f"Probe frame: {probe_frame}")
         for chunk in rest_chunks:
-            print(f"  chunk{chunk.index:02d}: {len(chunk.frames)} frames "
-                  f"({chunk.frames[0]}-{chunk.frames[-1]})")
+            head = " ".join(str(f) for f in chunk.frames[:8])
+            more = " ..." if len(chunk.frames) > 8 else ""
+            print(f"  chunk{chunk.index:02d}: {len(chunk.frames)} frames ({head}{more})")
         return EXIT_OK
 
-    # --- probe -------------------------------------------------------------
-    print(f"Probe frame {probe_frame} ...", flush=True)
-    started = time.time()
-    probe_results = runner.run_chunks(
-        probe_chunks, scratch / "probe", args.prmtop, args.trajectory,
-        params, args.water, WORKER_TCL,
-    )
-    probe_elapsed = time.time() - started
-    probe = probe_results[0]
-    if not probe.done:
-        return _fail(
-            f"the probe frame failed, so the full run was not started.\n"
-            f"--- worker output ---\n{probe.log[-4000:]}",
-            EXIT_PREFLIGHT,
-        )
-    print(f"Probe frame took {probe_elapsed:.1f}s")
-    if rest:
-        # The probe ran alone, so it does not see the memory contention that
-        # slows concurrent workers -- measured at ~2x at 4 workers and ~6x at
-        # 8 on this machine. Report a floor rather than a figure that reads
-        # like a prediction and is wrong by 2-4x.
-        n_waves = -(-len(rest) // max(1, args.workers))
-        print(f"Remaining: {len(rest)} frames in {n_waves} wave(s) across "
-              f"{args.workers} workers; at least "
-              f"{probe_elapsed * n_waves / 60:.1f} min "
-              f"(concurrent frames run slower than the probe)")
+    outdir.mkdir(parents=True, exist_ok=True)
+    keep_coords = not args.no_coords
+    # Workers append to frames.tsv, so chunk directories left by an earlier,
+    # interrupted invocation would feed stale rows to this one.
+    for phase in ("probe", "rest"):
+        shutil.rmtree(scratch / phase, ignore_errors=True)
 
-    probe_dir = scratch / "probe" / "chunk00"
-    atoms = parse.read_pruned_pdb(probe_dir / "ref.pdb")
-    covalent = parse.read_bond_pairs(probe_dir / "ref.cb")
-    donor_indices, acceptor_indices = _read_da_indices(probe_dir / "ref.da")
+    # Keep the input file next to the results, so a checkpointed run can be
+    # resumed from the repository alone.
+    input_copy = outdir / "pathways.in"
+    if not input_copy.exists() or input_copy.resolve() != args.input.resolve():
+        if not input_copy.exists() or input_copy.read_text() != input_text:
+            writer.atomic_write_text(input_copy, input_text)
 
-    # --- full run ----------------------------------------------------------
-    results = list(probe_results)
-    latest_records: list[parse.FrameRecord] = []
+    started_at = datetime.datetime.now().astimezone().isoformat()
+    prmtop_sha = _sha256(args.prmtop)
+    vmd_version = _vmd_version()
 
-    def flush(_result=None) -> None:
-        nonlocal latest_records
-        merged = preserved + collect_results(
-            scratch / "probe", probe_chunks, meta,
-            donor_indices, acceptor_indices, atoms, covalent,
-        ) + collect_results(
-            scratch / "rest", rest_chunks, meta,
-            donor_indices, acceptor_indices, atoms, covalent,
-        )
-        latest_records = merged
-        writer.write_couplings(couplings_csv, merged)
-        writer.write_paths(outdir / "paths.csv", merged)
-        writer.write_summary(outdir / "summary.txt", merged)
+    def write_run_json(status: str, interrupted: bool, frames_done: int) -> None:
+        traj_stat = args.trajectory.stat()
+        writer.write_run_json(run_json, {
+            "tool": "ariadne",
+            "status": status,
+            "started_at": started_at,
+            "written_at": datetime.datetime.now().astimezone().isoformat(),
+            "params": params.as_dict(),
+            "input_file": input_text,
+            "include_water": args.water,
+            "effective_bridge": params.effective_bridge(args.water),
+            "frame_order": order_name,
+            "prmtop": {"path": str(args.prmtop.resolve()), "sha256": prmtop_sha},
+            "trajectory": {
+                "path": str(args.trajectory.resolve()),
+                "bytes": traj_stat.st_size,
+                "mtime": datetime.datetime.fromtimestamp(traj_stat.st_mtime).isoformat(),
+                "n_frames": meta.n_frames,
+                "n_atoms": meta.n_atoms,
+                "first_time_ps": meta.times[0] if meta.times else None,
+                "last_time_ps": meta.times[-1] if meta.times else None,
+            },
+            "vmd": vmd_version,
+            "plugin": "pathways 1.4",
+            "pathcore": shutil.which("pathcore"),
+            "frames_requested": len(selected),
+            "frames_computed": frames_done,
+            "workers": args.workers,
+            "interrupted": interrupted,
+        })
 
-    interrupted = False
-    if rest:
+    # Written before any frame runs, so a checkpointed run carries its
+    # parameters and the --resume guard above can protect it.
+    write_run_json("running", False, 0)
+
+    checkpointer = None
+    if args.checkpoint is not None:
         try:
+            checkpointer = checkpoint.Checkpointer(
+                outdir, args.checkpoint, push=not args.checkpoint_no_push
+            )
+        except checkpoint.CheckpointError as exc:
+            return _fail(str(exc), EXIT_USAGE)
+        print(f"Checkpoints every {args.checkpoint:g} min to {checkpointer.root}"
+              + ("" if checkpointer.push else " (commit only, no push)"))
+
+    def describe(c: live.Collector) -> str:
+        done = sum(1 for f in selected if f in c.records)
+        return f"{done}/{len(selected)} frames"
+
+    def on_update(c: live.Collector) -> None:
+        if checkpointer is not None and c.n_new:
+            checkpointer.maybe(describe(c))
+
+    collector = live.Collector(
+        outdir, meta, selected, ordered, preserved=preserved,
+        keep_coords=keep_coords, frame_order_name=order_name, on_update=on_update,
+    )
+    collector.write_progress()
+
+    server = None
+    if args.monitor is not None:
+        from . import monitor as monitor_module
+        server = monitor_module.start_background(outdir, port=args.monitor)
+        print(f"Monitor: {server.url}")
+
+    # A container being reclaimed, or `kill`, sends SIGTERM: treat it like
+    # Ctrl-C so the workers stop, the outputs are flushed and a final
+    # checkpoint is taken.
+    def on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+    previous_handler = signal.signal(signal.SIGTERM, on_sigterm)
+
+    results: list[runner.WorkerResult] = []
+    interrupted = False
+    try:
+        # --- probe ---------------------------------------------------------
+        print(f"Probe frame {probe_frame} ...", flush=True)
+        started = time.time()
+        collector.watch("probe", scratch / "probe", probe_chunks)
+        probe_results = runner.run_chunks(
+            probe_chunks, scratch / "probe", args.prmtop, args.trajectory,
+            params, args.water, WORKER_TCL, coords=keep_coords,
+        )
+        probe_elapsed = time.time() - started
+        probe = probe_results[0]
+        if not probe.done:
+            return _fail(
+                f"the probe frame failed, so the full run was not started.\n"
+                f"--- worker output ---\n{probe.log[-4000:]}",
+                EXIT_PREFLIGHT,
+            )
+        print(f"Probe frame took {probe_elapsed:.1f}s")
+        if rest:
+            # The probe ran alone, so it does not see the memory contention that
+            # slows concurrent workers -- measured at ~2x at 4 workers and ~6x at
+            # 8 on this machine. Report a floor rather than a figure that reads
+            # like a prediction and is wrong by 2-4x.
+            n_waves = -(-len(rest) // max(1, args.workers))
+            print(f"Remaining: {len(rest)} frames in {n_waves} wave(s) across "
+                  f"{args.workers} workers; at least "
+                  f"{probe_elapsed * n_waves / 60:.1f} min "
+                  f"(concurrent frames run slower than the probe)")
+
+        collector.set_reference(scratch / "probe" / "chunk00")
+        collector.tick()
+        results = list(probe_results)
+
+        # --- full run ------------------------------------------------------
+        if rest:
+            collector.watch("rest", scratch / "rest", rest_chunks)
             results += runner.run_chunks(
                 rest_chunks, scratch / "rest", args.prmtop, args.trajectory,
-                params, args.water, WORKER_TCL, on_chunk_done=flush,
+                params, args.water, WORKER_TCL,
+                on_tick=collector.tick, coords=keep_coords,
             )
-        except KeyboardInterrupt:
-            interrupted = True
-            print("\nInterrupted; writing what has completed so far.", file=sys.stderr)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\nInterrupted; writing what has completed so far.", file=sys.stderr)
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
 
-    flush()
+    collector.poll()
+    collector.status = "interrupted" if interrupted else "finished"
+    collector.write()
+    latest_records = collector.merged()
+    frames_done_now = len([f for f in todo if f in collector.records])
 
     # --- provenance --------------------------------------------------------
-    traj_stat = args.trajectory.stat()
-    writer.write_run_json(run_json, {
-        "tool": "ariadne",
-        "written_at": datetime.datetime.now().astimezone().isoformat(),
-        "params": params.as_dict(),
-        "input_file": args.input.read_text(),
-        "include_water": args.water,
-        "effective_bridge": params.effective_bridge(args.water),
-        "prmtop": {"path": str(args.prmtop.resolve()), "sha256": _sha256(args.prmtop)},
-        "trajectory": {
-            "path": str(args.trajectory.resolve()),
-            "bytes": traj_stat.st_size,
-            "mtime": datetime.datetime.fromtimestamp(traj_stat.st_mtime).isoformat(),
-            "n_frames": meta.n_frames,
-            "n_atoms": meta.n_atoms,
-            "first_time_ps": meta.times[0] if meta.times else None,
-            "last_time_ps": meta.times[-1] if meta.times else None,
-        },
-        "vmd": _vmd_version(),
-        "plugin": "pathways 1.4",
-        "pathcore": shutil.which("pathcore"),
-        "frames_requested": len(selected),
-        "frames_computed": len(todo),
-        "workers": args.workers,
-        "interrupted": interrupted,
-    })
+    write_run_json(collector.status, interrupted, frames_done_now)
+    if checkpointer is not None:
+        checkpointer.final(describe(collector)
+                           + (" (interrupted)" if interrupted else " (finished)"))
+    if server is not None:
+        server.stop()
 
     failed = [r for r in results if not r.done]
     error_frames = [r for r in latest_records if r.status == parse.STATUS_ERROR]
@@ -351,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.keep_raw and not failed and not error_frames and not interrupted:
         shutil.rmtree(scratch, ignore_errors=True)
 
-    print(f"Wrote {outdir}/couplings.csv, paths.csv, run.json, summary.txt")
+    print(f"Wrote {outdir}/couplings.csv, paths.csv, run.json, summary.txt, progress.json")
     if error_frames:
         print(f"{len(error_frames)} frame(s) failed; worker logs kept under "
               f"{scratch}", file=sys.stderr)

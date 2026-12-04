@@ -1,0 +1,1026 @@
+/* ARIADNE monitor: live view of a pathway run.
+ *
+ * Data comes from the monitor server (/api/...) or, in an exported report,
+ * from window.ARIADNE_EMBED. Everything is drawn with plain SVG/canvas; the
+ * 3D panel uses NGL.
+ */
+"use strict";
+
+const EMBED = window.ARIADNE_EMBED || null;
+const SVGNS = "http://www.w3.org/2000/svg";
+const ROUTE_COLOURS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e",
+  "#17becf", "#8c564b", "#e377c2", "#bcbd22", "#7f7f7f", "#393b79", "#637939"];
+const BOND_NAME = { c: "covalent", h: "hbond", t: "through_space", "-": "" };
+const DASH = { c: "", h: "6 3", t: "1.5 3.5" };
+
+const S = {
+  state: null, etag: null,
+  selected: null,          // selected frame
+  mode: "frame", level: "atom", weight: "frames",
+  window: null,            // [t0_ps, t1_ps] or null
+  routeFilter: null,       // route id or null
+  highlightEdge: null,     // "a>b" atom ids
+  playing: false, playTimer: null,
+  stripColour: "route",
+  scene: null, sceneKeyIndex: null, coordsCache: new Map(),
+  geometry: null, geometryVersion: null, comparison: 0, driver: null,
+  vmd: null,
+};
+
+// ------------------------------------------------------------------ helpers
+
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs = {}, parent = null) {
+  const node = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (parent) parent.appendChild(node);
+  return node;
+}
+function routeColour(id) { return id < 0 ? "#999" : ROUTE_COLOURS[id % ROUTE_COLOURS.length]; }
+function viridis(t) {
+  t = Math.max(0, Math.min(1, t));
+  const stops = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
+  const x = t * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)), f = x - i;
+  const c = stops[i].map((v, k) => Math.round(v + f * (stops[i + 1][k] - v)));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+function fmtTime(s) {
+  if (s == null) return "–";
+  if (s < 90) return `${Math.round(s)} s`;
+  if (s < 5400) return `${Math.round(s / 60)} min`;
+  return `${(s / 3600).toFixed(1)} h`;
+}
+function fmtSci(v) { return v == null ? "–" : v.toExponential(2); }
+function frameTime(f) {
+  const r = S.state.run;
+  return r.t0_ps == null || r.dt_ps == null ? null : r.t0_ps + f * r.dt_ps;
+}
+const tip = $("tooltip");
+function showTip(evt, html) {
+  tip.innerHTML = html; tip.style.display = "block";
+  const x = Math.min(window.innerWidth - tip.offsetWidth - 8, evt.clientX + 14);
+  tip.style.left = x + "px"; tip.style.top = (evt.clientY + 14) + "px";
+}
+function hideTip() { tip.style.display = "none"; }
+function atomLabel(aid) {
+  const a = S.state.atoms[aid];
+  return `${a[1]}${a[2]}:${a[3]}`;
+}
+function resLabel(rkey) {
+  const r = S.state.residues.find((x) => x.key === rkey);
+  return r ? `${r.resname}${r.resid}` : rkey;
+}
+
+// ------------------------------------------------------------------ data
+
+async function fetchState() {
+  if (EMBED) return EMBED.state;
+  const headers = S.etag ? { "If-None-Match": S.etag } : {};
+  const res = await fetch("/api/state", { headers, cache: "no-store" });
+  if (res.status === 304) return null;
+  S.etag = res.headers.get("ETag");
+  return res.json();
+}
+async function fetchScene() {
+  if (EMBED) return EMBED.scene;
+  const info = await (await fetch("/api/scene", { cache: "no-store" })).json();
+  if (!info.n_atoms) return null;
+  info.pdb = await (await fetch("/api/scene.pdb", { cache: "no-store" })).text();
+  return info;
+}
+let _embedFrames = null;
+function nearestEmbedded(frame) {
+  if (!_embedFrames) _embedFrames = Object.keys(EMBED.coords).map(Number).sort((a, b) => a - b);
+  let best = null;
+  for (const f of _embedFrames) if (best == null || Math.abs(f - frame) < Math.abs(best - frame)) best = f;
+  return best;
+}
+
+async function fetchCoords(frame) {
+  if (S.coordsCache.has(frame)) return S.coordsCache.get(frame);
+  let arr = null;
+  if (EMBED) {
+    const b64 = EMBED.coords[String(frame)];
+    if (b64) {
+      const bin = atob(b64), bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      arr = new Float32Array(bytes.buffer);
+    }
+  } else {
+    const res = await fetch(`/api/coords/${frame}`, { cache: "no-store" });
+    if (res.ok) arr = new Float32Array(await res.arrayBuffer());
+  }
+  if (arr) {
+    if (S.coordsCache.size > 300) S.coordsCache.clear();
+    S.coordsCache.set(frame, arr);
+  }
+  return arr;
+}
+async function fetchGeometry() {
+  if (EMBED) return EMBED.geometry;
+  return (await fetch("/api/geometry", { cache: "no-store" })).json();
+}
+
+// ------------------------------------------------------------------ derived
+
+function framesById() {
+  const m = new Map();
+  for (const row of S.state.frames) m.set(row[0], row);
+  return m;
+}
+function okFrames() {
+  return S.state.frames.filter((r) => r[3] === 0 && S.state.paths[String(r[0])]);
+}
+function computedSorted() { return S.state.frames.map((r) => r[0]); }
+function filteredFrames() {
+  let rows = okFrames();
+  if (S.window) rows = rows.filter((r) => r[1] != null && r[1] >= S.window[0] && r[1] <= S.window[1]);
+  if (S.routeFilter != null) rows = rows.filter((r) => r[4] === S.routeFilter);
+  return rows;
+}
+
+/* Aggregate jumps over a set of frames. Returns {edges: Map(key -> {...}),
+ * nodes: Map(id -> weight), total}. Keys are "a>b" for atoms, residues keys
+ * "ra>rb" for the residue level. */
+function aggregate(rows, level, weight) {
+  const edges = new Map(), nodes = new Map();
+  let total = 0;
+  for (const row of rows) {
+    const p = S.state.paths[String(row[0])];
+    if (!p) continue;
+    const w = weight === "t2" ? (row[2] || 0) ** 2 : 1;
+    total += w;
+    const [ids, codes] = p;
+    const seenNodes = new Set(), seenEdges = new Set();
+    for (let k = 0; k < ids.length; k++) {
+      const node = level === "atom" ? ids[k] : resKeyOf(ids[k]);
+      if (!seenNodes.has(node)) { seenNodes.add(node); nodes.set(node, (nodes.get(node) || 0) + w); }
+      if (k === 0) continue;
+      let a = level === "atom" ? ids[k - 1] : resKeyOf(ids[k - 1]);
+      let b = node;
+      if (level === "residue" && a === b) continue;
+      const key = `${a}>${b}>${level === "atom" ? codes[k] : codes[k]}`;
+      if (seenEdges.has(key)) continue;
+      seenEdges.add(key);
+      let e = edges.get(key);
+      if (!e) { e = { a, b, code: codes[k], w: 0, n: 0, logs: [] }; edges.set(key, e); }
+      e.w += w; e.n += 1;
+      if (row[2]) e.logs.push(Math.log10(row[2]));
+    }
+  }
+  return { edges, nodes, total };
+}
+function resKeyOf(aid) { const a = S.state.atoms[aid]; return `${a[4]}:${a[2]}`; }
+
+// ------------------------------------------------------------------ header
+
+function renderHeader() {
+  const st = S.state, p = st.progress, run = st.run;
+  $("runname").textContent = `${run.name}  ·  ${run.donor || ""} → ${run.acceptor || ""}`;
+  const status = run.status || p.status || "finished";
+  $("status").textContent = status;
+  $("status").className = "pill " + status;
+  const total = p.n_selected || st.frames.length || 1;
+  const counts = { ok: 0, no_path: 0, error: 0 };
+  for (const r of st.frames) counts[["ok", "no_path", "error"][r[3]]] += 1;
+  $("bar-ok").style.width = (100 * counts.ok / total) + "%";
+  $("bar-nopath").style.width = (100 * counts.no_path / total) + "%";
+  $("bar-err").style.width = (100 * counts.error / total) + "%";
+  const done = counts.ok + counts.no_path + counts.error;
+  let text = `${done} / ${total} frames (${(100 * done / total).toFixed(1)}%)`;
+  if (counts.no_path) text += ` · ${counts.no_path} no path`;
+  if (counts.error) text += ` · ${counts.error} error`;
+  if (p.frame_seconds) {
+    const secs = Object.values(p.frame_seconds);
+    if (secs.length) text += ` · ${(secs.reduce((a, b) => a + b, 0) / secs.length).toFixed(1)} s per frame per worker`;
+  }
+  if (status === "running" && p.eta_seconds != null) text += ` · about ${fmtTime(p.eta_seconds)} left`;
+  if (run.frame_order) text += ` · ${run.frame_order} order`;
+  $("progresstext").textContent = text;
+  const running = (p.workers || []).filter((w) => w.current_frame != null);
+  $("workers").textContent = status === "running" && running.length
+    ? `computing now: ${running.map((w) => "frame " + w.current_frame).join(", ")}` : "";
+}
+
+// ------------------------------------------------------------------ strip
+
+function renderStrip() {
+  const canvas = $("strip"), st = S.state;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+  const n = st.run.n_frames, barTop = 12, barH = H - 26;
+  const cw = W / n;
+  const byId = framesById();
+  const selectedSet = new Set(st.progress.order || []);
+  const logs = st.frames.filter((r) => r[2]).map((r) => Math.log10(r[2]));
+  const lo = Math.min(...logs), hi = Math.max(...logs);
+  for (let f = 0; f < n; f++) {
+    const row = byId.get(f);
+    let colour;
+    if (!row) colour = selectedSet.size && !selectedSet.has(f) ? "#f3f2ef" : getComputedStyle(document.documentElement).getPropertyValue("--pending");
+    else if (row[3] === 1) colour = "#7d7d7d";
+    else if (row[3] === 2) colour = "#c0392b";
+    else if (S.stripColour === "coupling") colour = viridis((Math.log10(row[2]) - lo) / ((hi - lo) || 1));
+    else colour = routeColour(row[4]);
+    if (S.routeFilter != null && row && row[4] !== S.routeFilter) colour = "#d8d5cf";
+    ctx.fillStyle = colour;
+    ctx.fillRect(f * cw, barTop, Math.max(cw - (cw > 3 ? 0.5 : 0), 0.6), barH);
+  }
+  if (S.window && st.run.t0_ps != null) {
+    const f0 = (S.window[0] - st.run.t0_ps) / st.run.dt_ps, f1 = (S.window[1] - st.run.t0_ps) / st.run.dt_ps;
+    ctx.fillStyle = "rgba(180,82,12,0.13)";
+    ctx.fillRect(f0 * cw, 2, (f1 - f0 + 1) * cw, H - 4);
+  }
+  ctx.fillStyle = "#b4520c";
+  for (const w of st.progress.workers || []) {
+    if (w.current_frame == null || st.run.status !== "running") continue;
+    const x = (w.current_frame + 0.5) * cw;
+    ctx.beginPath(); ctx.moveTo(x - 5, 1); ctx.lineTo(x + 5, 1); ctx.lineTo(x, 10); ctx.fill();
+  }
+  if (S.selected != null) {
+    const x = (S.selected + 0.5) * cw;
+    ctx.fillStyle = "#111";
+    ctx.fillRect(x - 1, barTop - 3, 2, barH + 6);
+  }
+  ctx.fillStyle = "#6b6b70"; ctx.font = "10px system-ui";
+  const ticks = 10;
+  for (let i = 0; i <= ticks; i++) {
+    const f = Math.round(i * (n - 1) / ticks);
+    const t = frameTime(f);
+    const label = t == null ? `${f}` : `${f} · ${(t / 1000).toFixed(1)} ns`;
+    ctx.textAlign = i === 0 ? "left" : i === ticks ? "right" : "center";
+    ctx.fillText(label, (f + 0.5) * cw, H - 2);
+  }
+}
+
+function stripFrameAt(evt) {
+  const canvas = $("strip"), rect = canvas.getBoundingClientRect();
+  const f = Math.floor((evt.clientX - rect.left) / rect.width * S.state.run.n_frames);
+  const computed = computedSorted();
+  if (!computed.length) return null;
+  let best = computed[0];
+  for (const c of computed) if (Math.abs(c - f) < Math.abs(best - f)) best = c;
+  return best;
+}
+
+// ------------------------------------------------------------------ frame info
+
+function renderFrameInfo() {
+  const box = $("frameinfo");
+  if (S.selected == null) { box.textContent = "No frame selected yet."; return; }
+  const row = framesById().get(S.selected);
+  if (!row) { box.textContent = ""; return; }
+  const status = ["ok", "no path", "error"][row[3]];
+  const t = row[1] != null ? `${(row[1] / 1000).toFixed(2)} ns` : "";
+  const route = S.state.routes.find((r) => r.id === row[4]);
+  let html = `<b>Frame ${row[0]}</b> · ${t} · ${status}`;
+  if (row[2]) html += ` · T_DA ${fmtSci(row[2])} (log₁₀ ${Math.log10(row[2]).toFixed(2)})`;
+  if (route) html += ` · <span class="sw" style="background:${routeColour(route.id)}"></span> ${route.label}`;
+  const p = S.state.paths[String(row[0])];
+  if (p) {
+    const c = S.state.run.colors;
+    const col = { c: c.covalent, h: c.hbond, t: c.through_space };
+    const parts = p[0].map((aid, k) => {
+      const lab = atomLabel(aid);
+      if (k === 0) return lab;
+      return `<span class="bt" style="background:${col[p[1][k]]}55">${BOND_NAME[p[1][k]].replace("_", "-")}</span>${lab}`;
+    });
+    html += `<div class="steps">${parts.join(" ")}</div>`;
+  }
+  box.innerHTML = html;
+}
+
+// ------------------------------------------------------------------ graph layout
+
+function layout() {
+  const st = S.state;
+  const W = Math.max(600, $("graph").clientWidth || 800);
+  const atomsByRes = new Map();
+  st.atoms.forEach((a, id) => {
+    const k = `${a[4]}:${a[2]}`;
+    if (!atomsByRes.has(k)) atomsByRes.set(k, []);
+    atomsByRes.get(k).push(id);
+  });
+  for (const ids of atomsByRes.values()) ids.sort((x, y) => (st.atom_x[x] || 0) - (st.atom_x[y] || 0));
+  const lanes = [...new Set(st.residues.map((r) => r.lane))];
+  const maxLane = Math.max(1, ...lanes.map(Math.abs));
+  const laneH = 100;
+  const H = (2 * maxLane + 1) * laneH + 20;
+  const boxes = new Map();
+  const perLane = new Map();
+  for (const r of st.residues) {
+    const n = (atomsByRes.get(r.key) || []).length;
+    const cols = n > 9 ? Math.ceil(n / 2) : n;
+    const w = S.level === "atom" ? Math.max(58, cols * 21 + 14) : 74;
+    const h = S.level === "atom" ? (n > 9 ? 58 : 44) : 34;
+    const box = { key: r.key, r, w, h, n, cols, x: 0, y: H / 2 + r.lane * laneH - h / 2 };
+    boxes.set(r.key, box);
+    if (!perLane.has(r.lane)) perLane.set(r.lane, []);
+    perLane.get(r.lane).push(box);
+  }
+  const margin = 16;
+  let maxRight = W - margin;
+  for (const list of perLane.values()) {
+    list.sort((a, b) => a.r.x - b.r.x);
+    let right = margin;
+    for (const b of list) {
+      b.x = Math.max(margin + b.r.x * (W - 2 * margin - b.w), right + 14);
+      right = b.x + b.w;
+    }
+    maxRight = Math.max(maxRight, right + margin);
+  }
+  const atomPos = new Map();
+  for (const b of boxes.values()) {
+    const ids = atomsByRes.get(b.key) || [];
+    ids.forEach((id, i) => {
+      const row = b.n > 9 ? Math.floor(i / b.cols) : 0;
+      const col = b.n > 9 ? i % b.cols : i;
+      atomPos.set(id, { x: b.x + 14 + col * 21, y: b.y + (b.n > 9 ? 26 + row * 20 : 28) });
+    });
+  }
+  return { W: maxRight, H, boxes, atomPos, atomsByRes };
+}
+
+function nodePoint(L, node) {
+  if (S.level === "atom") return L.atomPos.get(node);
+  const b = L.boxes.get(node);
+  return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+}
+
+function edgePath(L, e, bend) {
+  const p = nodePoint(L, e.a), q = nodePoint(L, e.b);
+  if (!p || !q) return null;
+  const sameRes = S.level === "atom" && resKeyOf(e.a) === resKeyOf(e.b);
+  if (sameRes && Math.abs(p.y - q.y) < 1) {
+    const mx = (p.x + q.x) / 2, my = p.y - 10 - Math.min(14, Math.abs(q.x - p.x) / 4);
+    return `M${p.x},${p.y} Q${mx},${my} ${q.x},${q.y}`;
+  }
+  const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
+  const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1;
+  const off = bend * Math.min(40, len / 5);
+  return `M${p.x},${p.y} Q${mx - dy / len * off},${my + dx / len * off} ${q.x},${q.y}`;
+}
+
+function renderGraph() {
+  const svg = $("graph");
+  svg.innerHTML = "";
+  const st = S.state;
+  if (!st.residues.length) {
+    el("text", { x: 20, y: 40, fill: "#6b6b70" }, svg).textContent = "No pathway computed yet.";
+    return;
+  }
+  const L = layout();
+  svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
+  svg.style.height = Math.min(620, Math.max(200, svg.clientWidth * L.H / L.W)) + "px";
+  const rows = filteredFrames();
+  const agg = aggregate(rows, S.level, S.weight);
+  const ink = "#1d1d1f";
+
+  // residue boxes
+  for (const b of L.boxes.values()) {
+    const g = el("g", {}, svg);
+    const visits = S.level === "residue" ? (agg.nodes.get(b.key) || 0) / (agg.total || 1) : 0;
+    el("rect", {
+      x: b.x, y: b.y, width: b.w, height: b.h, rx: 7,
+      fill: S.level === "residue" ? `rgba(29,29,31,${0.04 + 0.5 * visits})` : "#faf9f6",
+      stroke: "#cfccc5",
+    }, g);
+    const label = el("text", { x: b.x + 7, y: b.y + 12, "font-size": 11, "font-weight": 600, fill: "#444" }, g);
+    label.textContent = `${b.r.resname}${b.r.resid}`;
+    g.addEventListener("mousemove", (evt) => {
+      const n = agg.nodes.get(b.key);
+      showTip(evt, `<b>${b.r.resname}${b.r.resid}</b> (segid ${b.r.segid})` +
+        (S.level === "residue" && n ? `<br>on the path in ${(100 * n / agg.total).toFixed(1)}% of shown frames` : ""));
+    });
+    g.addEventListener("mouseleave", hideTip);
+  }
+
+  const edgeLayer = el("g", {}, svg);
+  const maxW = Math.max(...[...agg.edges.values()].map((e) => e.w), 1e-300);
+  const frameRow = S.selected != null ? framesById().get(S.selected) : null;
+  const framePath = frameRow ? st.paths[String(frameRow[0])] : null;
+
+  // bend parallel edges between the same pair
+  const pairCount = new Map();
+  const edges = [...agg.edges.values()].sort((x, y) => x.w - y.w);
+  for (const e of edges) {
+    const pk = [e.a, e.b].sort().join("|");
+    const k = pairCount.get(pk) || 0;
+    pairCount.set(pk, k + 1);
+    e.bend = k === 0 ? 0.35 : (k % 2 ? -1 : 1) * (0.35 + 0.5 * Math.ceil(k / 2));
+  }
+  const super_ = S.mode === "super";
+  for (const e of edges) {
+    const d = edgePath(L, e, e.bend);
+    if (!d) continue;
+    const frac = e.w / (agg.total || 1);
+    const rel = e.w / maxW;
+    const opacity = super_ ? 0.1 + 0.9 * Math.sqrt(rel) : 0.12;
+    const width = super_ ? 1 + 6.5 * rel : 1.2;
+    const path = el("path", {
+      d, fill: "none", stroke: super_ ? ink : "#9b978f",
+      "stroke-opacity": opacity, "stroke-width": width,
+      "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
+    }, edgeLayer);
+    const key = `${e.a}>${e.b}`;
+    if (S.highlightEdge === key) { path.setAttribute("stroke", "#b4520c"); path.setAttribute("stroke-opacity", 1); }
+    const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": 10 }, edgeLayer);
+    hit.style.cursor = "pointer";
+    hit.addEventListener("mousemove", (evt) => {
+      const mean = e.logs.length ? (e.logs.reduce((a, b) => a + b, 0) / e.logs.length).toFixed(2) : "–";
+      const a = S.level === "atom" ? atomLabel(e.a) : resLabel(e.a);
+      const b = S.level === "atom" ? atomLabel(e.b) : resLabel(e.b);
+      showTip(evt, `<b>${a} → ${b}</b> · ${BOND_NAME[e.code].replace("_", "-")}<br>` +
+        `${e.n} frame(s)${S.weight === "t2" ? `, ${(100 * frac).toFixed(1)}% of ΣT_DA²` : ` (${(100 * frac).toFixed(1)}% of shown)`}` +
+        `<br>mean log₁₀ T_DA of those frames: ${mean}<br><i>click to highlight in 3D</i>`);
+    });
+    hit.addEventListener("mouseleave", hideTip);
+    hit.addEventListener("click", () => {
+      S.highlightEdge = S.highlightEdge === key ? null : key;
+      renderGraph(); update3D();
+    });
+  }
+
+  // selected frame on top
+  if (!super_ && framePath) {
+    const [ids, codes] = framePath;
+    const c = st.run.colors, col = { c: c.covalent, h: c.hbond, t: c.through_space };
+    for (let k = 1; k < ids.length; k++) {
+      let a = ids[k - 1], b = ids[k];
+      if (S.level === "residue") { a = resKeyOf(a); b = resKeyOf(b); if (a === b) continue; }
+      const e = agg.edges.get(`${a}>${b}>${codes[k]}`) || { a, b, code: codes[k], bend: 0.35 };
+      const d = edgePath(L, e, e.bend || 0.35);
+      if (!d) continue;
+      el("path", { d, fill: "none", stroke: "#1d1d1f", "stroke-width": 5.5, "stroke-linecap": "round",
+        "stroke-dasharray": DASH[codes[k]] || "" }, edgeLayer);
+      el("path", { d, fill: "none", stroke: col[codes[k]], "stroke-width": 3.2, "stroke-linecap": "round",
+        "stroke-dasharray": DASH[codes[k]] || "" }, edgeLayer);
+    }
+  }
+
+  // atoms
+  if (S.level === "atom") {
+    const onPath = new Set(framePath && !super_ ? framePath[0] : []);
+    for (const [id, p] of L.atomPos) {
+      const frac = (agg.nodes.get(id) || 0) / (agg.total || 1);
+      const g = el("g", {}, svg);
+      el("circle", {
+        cx: p.x, cy: p.y, r: onPath.has(id) ? 5.5 : 4.5,
+        fill: super_ ? `rgba(29,29,31,${0.12 + 0.88 * frac})` : (onPath.has(id) ? "#1d1d1f" : "#fff"),
+        stroke: "#555", "stroke-width": 1,
+      }, g);
+      const t = el("text", { x: p.x, y: p.y + 14, "font-size": 7.5, "text-anchor": "middle", fill: "#555" }, g);
+      t.textContent = st.atoms[id][3];
+      g.addEventListener("mousemove", (evt) => showTip(evt,
+        `<b>${atomLabel(id)}</b><br>on the path in ${(100 * frac).toFixed(1)}% of shown frames`));
+      g.addEventListener("mouseleave", hideTip);
+    }
+  }
+
+  // filter text and legend
+  const bits = [];
+  if (S.window) bits.push(`time ${(S.window[0] / 1000).toFixed(1)}–${(S.window[1] / 1000).toFixed(1)} ns`);
+  if (S.routeFilter != null) bits.push(`route: ${S.state.routes.find((r) => r.id === S.routeFilter)?.label}`);
+  $("filterinfo").textContent = (super_ ? `Superimposed over ${rows.length} frame(s)` : `Frame ${S.selected ?? "–"} on top of all ${rows.length} shown frame(s)`) +
+    (bits.length ? " · restricted to " + bits.join(", ") : "");
+  const legend = $("graph-legend");
+  legend.innerHTML = "";
+  for (const [code, name] of [["c", "covalent"], ["h", "H-bond"], ["t", "through-space"]]) {
+    const span = document.createElement("span");
+    span.innerHTML = `<svg width="34" height="10"><line x1="2" y1="5" x2="32" y2="5" stroke="#1d1d1f" stroke-width="2.5" stroke-dasharray="${DASH[code]}"/></svg> ${name}`;
+    legend.appendChild(span);
+  }
+  const span = document.createElement("span");
+  span.textContent = super_ ? "Darker and thicker = jump used in more frames" : "Coloured = the selected frame's path (VMD colours); grey = every jump seen";
+  legend.appendChild(span);
+}
+
+// ------------------------------------------------------------------ coupling plot
+
+function renderCoupling() {
+  const svg = $("coupling");
+  svg.innerHTML = "";
+  const st = S.state;
+  const rows = st.frames.filter((r) => r[2] && r[1] != null);
+  const W = svg.clientWidth || 600, H = 240, m = { l: 52, r: 10, t: 10, b: 28 };
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  if (!rows.length) return;
+  const t0 = st.run.t0_ps ?? 0, t1 = st.run.t0_ps != null ? st.run.t0_ps + (st.run.n_frames - 1) * st.run.dt_ps : 1;
+  const ys = rows.map((r) => Math.log10(r[2]));
+  const y0 = Math.floor(Math.min(...ys) * 2) / 2, y1 = Math.ceil(Math.max(...ys) * 2) / 2;
+  const X = (t) => m.l + (t - t0) / ((t1 - t0) || 1) * (W - m.l - m.r);
+  const Y = (v) => H - m.b - (v - y0) / ((y1 - y0) || 1) * (H - m.t - m.b);
+  const ax = el("g", { class: "axis" }, svg);
+  for (let v = y0; v <= y1 + 1e-9; v += 0.5) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
+    el("text", { x: m.l - 5, y: Y(v) + 3, "text-anchor": "end" }, ax).textContent = v.toFixed(1);
+  }
+  const ticks = 8;
+  for (let i = 0; i <= ticks; i++) {
+    const t = t0 + i * (t1 - t0) / ticks;
+    el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, ax).textContent = (t / 1000).toFixed(0);
+  }
+  el("text", { x: W - m.r, y: H - 1, "text-anchor": "end" }, ax).textContent = "time (ns)";
+  el("text", { x: 11, y: (H - m.b + m.t) / 2, transform: `rotate(-90 11 ${(H - m.b + m.t) / 2})`, "text-anchor": "middle" }, ax).textContent = "log₁₀ T_DA";
+  if (S.window) el("rect", { x: X(S.window[0]), y: m.t, width: Math.max(1, X(S.window[1]) - X(S.window[0])), height: H - m.t - m.b, fill: "rgba(180,82,12,0.12)" }, svg);
+  const g = el("g", {}, svg);
+  for (const r of rows) {
+    const faded = S.routeFilter != null && r[4] !== S.routeFilter;
+    el("circle", { cx: X(r[1]), cy: Y(Math.log10(r[2])), r: r[0] === S.selected ? 5 : 2.6,
+      fill: faded ? "#d8d5cf" : routeColour(r[4]), "fill-opacity": faded ? 0.6 : 0.85,
+      stroke: r[0] === S.selected ? "#111" : "none", "stroke-width": 1.5 }, g);
+  }
+  // brushing and clicking
+  let start = null, rect = null;
+  svg.onmousedown = (evt) => {
+    const bb = svg.getBoundingClientRect();
+    start = (evt.clientX - bb.left) * W / bb.width;
+    rect = el("rect", { x: start, y: m.t, width: 0, height: H - m.t - m.b, fill: "rgba(180,82,12,0.18)" }, svg);
+  };
+  svg.onmousemove = (evt) => {
+    if (start == null) return;
+    const bb = svg.getBoundingClientRect(), x = (evt.clientX - bb.left) * W / bb.width;
+    rect.setAttribute("x", Math.min(start, x)); rect.setAttribute("width", Math.abs(x - start));
+  };
+  svg.onmouseup = (evt) => {
+    if (start == null) return;
+    const bb = svg.getBoundingClientRect(), x = (evt.clientX - bb.left) * W / bb.width;
+    const inv = (px) => t0 + (px - m.l) / (W - m.l - m.r) * (t1 - t0);
+    if (Math.abs(x - start) < 4) {
+      const t = inv(x);
+      let best = null;
+      for (const r of rows) if (!best || Math.abs(r[1] - t) < Math.abs(best[1] - t)) best = r;
+      if (best) select(best[0]);
+    } else {
+      S.window = [inv(Math.min(start, x)), inv(Math.max(start, x))];
+      renderAll();
+    }
+    start = null;
+  };
+  svg.ondblclick = () => { S.window = null; renderAll(); };
+}
+
+// ------------------------------------------------------------------ routes
+
+function renderRoutes() {
+  const st = S.state, box = $("routes");
+  const rows = (() => {
+    let r = okFrames();
+    if (S.window) r = r.filter((x) => x[1] >= S.window[0] && x[1] <= S.window[1]);
+    return r;
+  })();
+  const counts = new Map(), logs = new Map();
+  for (const r of rows) {
+    counts.set(r[4], (counts.get(r[4]) || 0) + 1);
+    if (!logs.has(r[4])) logs.set(r[4], []);
+    logs.get(r[4]).push(Math.log10(r[2]));
+  }
+  const routes = [...st.routes].sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0));
+  let html = `<table><tr><th></th><th>route${S.window ? " (in time window)" : ""}</th><th class="num">frames</th><th class="num">%</th><th class="num">mean log₁₀ T_DA</th></tr>`;
+  for (const r of routes) {
+    const n = counts.get(r.id) || 0;
+    if (!n && S.window) continue;
+    const l = logs.get(r.id) || [];
+    const mean = l.length ? (l.reduce((a, b) => a + b, 0) / l.length).toFixed(2) : "–";
+    html += `<tr class="route ${S.routeFilter === r.id ? "on" : ""}" data-id="${r.id}"><td><span class="sw" style="background:${routeColour(r.id)}"></span></td>` +
+      `<td>${r.label}</td><td class="num">${n}</td><td class="num">${(100 * n / (rows.length || 1)).toFixed(1)}</td><td class="num">${mean}</td></tr>`;
+  }
+  box.innerHTML = html + "</table>";
+  box.querySelectorAll("tr.route").forEach((tr) => tr.addEventListener("click", () => {
+    const id = Number(tr.dataset.id);
+    S.routeFilter = S.routeFilter === id ? null : id;
+    renderAll();
+  }));
+  renderRouteRaster(routes.slice(0, 8));
+}
+
+function renderRouteRaster(routes) {
+  const canvas = $("route-raster"), st = S.state;
+  const dpr = window.devicePixelRatio || 1;
+  const rowH = 9, H = routes.length * rowH + 4, W = canvas.clientWidth;
+  canvas.style.height = H + "px";
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const n = st.run.n_frames, cw = W / n;
+  routes.forEach((r, i) => {
+    ctx.fillStyle = "#f1efea";
+    ctx.fillRect(0, i * rowH + 1, W, rowH - 2);
+  });
+  const idx = new Map(routes.map((r, i) => [r.id, i]));
+  for (const row of okFrames()) {
+    const i = idx.get(row[4]);
+    if (i == null) continue;
+    ctx.fillStyle = routeColour(row[4]);
+    ctx.fillRect(row[0] * cw, i * rowH + 1, Math.max(cw, 1), rowH - 2);
+  }
+  canvas.title = "Route against time: one row per route (most frequent first), one column per frame.";
+}
+
+// ------------------------------------------------------------------ 3D
+
+const V = { stage: null, comp: null, pathShape: null, ghostShape: null, driverShape: null,
+  sceneLoaded: false, keyIndex: null, residues: null, frameShown: null, busy: false };
+
+async function init3D() {
+  const msg = $("viewer-msg");
+  if (typeof NGL === "undefined") { msg.textContent = "3D viewer could not load."; return; }
+  if (!S.state.has_coords) {
+    msg.innerHTML = "No coordinates stored for this run.<br>New runs keep them automatically; for an older run use<br><code>ariadne coords RUNDIR</code>.";
+    return;
+  }
+  const scene = await fetchScene();
+  if (!scene) { msg.textContent = "No coordinates stored for this run yet."; return; }
+  S.scene = scene;
+  V.keyIndex = new Map(scene.keys.map((k, i) => [k, i]));
+  V.residues = new Map();
+  scene.keys.forEach((k, i) => {
+    const rk = k.split(":").slice(0, 2).join(":");
+    if (!V.residues.has(rk)) V.residues.set(rk, []);
+    V.residues.get(rk).push(i);
+  });
+  V.stage = new NGL.Stage("viewer", { backgroundColor: "white", tooltip: true });
+  window.addEventListener("resize", () => V.stage.handleResize());
+  V.comp = await V.stage.loadFile(new Blob([scene.pdb], { type: "text/plain" }), { ext: "pdb", name: "scene" });
+  if (V.comp.structure.atomCount !== scene.n_atoms) {
+    msg.textContent = `3D scene mismatch (${V.comp.structure.atomCount} vs ${scene.n_atoms} atoms).`;
+    return;
+  }
+  V.sceneLoaded = true;
+  msg.textContent = "";
+  await update3D(true);
+}
+
+function pathSceneIndices(frame) {
+  const p = S.state.paths[String(frame)];
+  if (!p) return null;
+  return p[0].map((aid) => V.keyIndex.get(S.state.atoms[aid][0]));
+}
+
+function contextSelection(coords, pathIdx) {
+  const R2 = (S.state.run.context_radius || 12) ** 2;
+  const near = new Set();
+  const pts = pathIdx.filter((i) => i != null).map((i) => [coords[3 * i], coords[3 * i + 1], coords[3 * i + 2]]);
+  for (const [rk, ids] of V.residues) {
+    outer: for (const i of ids) {
+      const x = coords[3 * i], y = coords[3 * i + 1], z = coords[3 * i + 2];
+      for (const p of pts) {
+        if ((x - p[0]) ** 2 + (y - p[1]) ** 2 + (z - p[2]) ** 2 <= R2) { near.add(rk); break outer; }
+      }
+    }
+  }
+  return near;
+}
+
+function indexSel(ids) { return ids.length ? "@" + ids.join(",") : "none"; }
+
+async function update3D(recentre = false) {
+  if (!V.sceneLoaded || S.selected == null || V.busy) return;
+  V.busy = true;
+  try {
+    let frame = S.selected;
+    let coords = await fetchCoords(frame);
+    const msg = $("viewer-msg");
+    let note = "";
+    if (!coords && EMBED) {
+      // A report keeps 3D for a subset of frames: show the nearest one, and say so.
+      const near = nearestEmbedded(frame);
+      if (near != null) {
+        coords = await fetchCoords(near);
+        note = `Frame ${frame} has no 3D in this report; showing frame ${near}.`;
+        frame = near;
+      }
+    }
+    if (!coords) {
+      msg.textContent = `No coordinates for frame ${frame}.`;
+      V.frameShown = S.selected;
+      return;
+    }
+    msg.textContent = "";
+    $("viewer-note").textContent = note;
+    if (coords.length !== 3 * S.scene.n_atoms) return;
+    V.comp.structure.updatePosition(coords);
+    const pathIdx = pathSceneIndices(frame) || [];
+    const near = contextSelection(coords, pathIdx);
+    const pathRes = new Set(pathIdx.filter((i) => i != null).map((i) => S.scene.keys[i].split(":").slice(0, 2).join(":")));
+    const ctxIdx = [], resIdx = [];
+    for (const [rk, ids] of V.residues) {
+      if (near.has(rk)) ctxIdx.push(...ids);
+      if (pathRes.has(rk)) resIdx.push(...ids);
+    }
+    V.comp.removeAllRepresentations();
+    V.comp.addRepresentation("cartoon", { sele: indexSel(ctxIdx), color: "#b9b6ae", opacity: 0.55, side: "front" });
+    V.comp.addRepresentation("licorice", { sele: indexSel(resIdx), colorScheme: "element", radius: 0.12, opacity: 0.9 });
+    V.comp.addRepresentation("line", { sele: indexSel(ctxIdx.filter((i) => !resIdx.includes(i))), colorValue: "#cfccc5", opacity: 0.35 });
+    drawPathShape(coords, frame, pathIdx);
+    await drawGhost();
+    drawDriverShape(coords);
+    V.comp.updateRepresentations({ position: true });
+    if (recentre || V.frameShown == null) recentre3D(coords, pathIdx);
+    V.frameShown = S.selected;
+  } finally {
+    V.busy = false;
+    if (V.frameShown !== S.selected) setTimeout(() => update3D(), 0);
+  }
+}
+
+function hexToRgb(hex) {
+  const v = parseInt(hex.slice(1), 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+}
+
+function drawPathShape(coords, frame, pathIdx) {
+  if (V.pathShape) { V.stage.removeComponent(V.pathShape); V.pathShape = null; }
+  const p = S.state.paths[String(frame)];
+  if (!p) return;
+  const c = S.state.run.colors, col = { c: c.covalent, h: c.hbond, t: c.through_space };
+  const shape = new NGL.Shape("path");
+  const radius = S.state.run.view_radius || 0.3;
+  const pt = (i) => [coords[3 * i], coords[3 * i + 1], coords[3 * i + 2]];
+  for (let k = 1; k < pathIdx.length; k++) {
+    const a = pathIdx[k - 1], b = pathIdx[k];
+    if (a == null || b == null) continue;
+    const key = `${p[0][k - 1]}>${p[0][k]}`;
+    const hl = S.highlightEdge === key;
+    shape.addCylinder(pt(a), pt(b), hexToRgb(hl ? "#ff2d55" : col[p[1][k]]), hl ? radius * 1.8 : radius,
+      `${atomLabel(p[0][k - 1])} → ${atomLabel(p[0][k])} (${BOND_NAME[p[1][k]]})`);
+  }
+  for (const i of pathIdx) if (i != null) shape.addSphere(pt(i), [0.25, 0.25, 0.25], radius * 1.25, S.scene.keys[i]);
+  // a highlighted jump that this frame does not use: draw it dashed
+  if (S.highlightEdge && !p[0].some((_, k) => k && `${p[0][k - 1]}>${p[0][k]}` === S.highlightEdge)) {
+    const [ea, eb] = S.highlightEdge.split(">").map(Number);
+    const ia = V.keyIndex.get(S.state.atoms[ea][0]), ib = V.keyIndex.get(S.state.atoms[eb][0]);
+    if (ia != null && ib != null) dashed(shape, pt(ia), pt(ib), [1, 0.18, 0.33], `${atomLabel(ea)} – ${atomLabel(eb)} (not used in this frame)`);
+  }
+  V.pathShape = V.stage.addComponentFromObject(shape);
+  V.pathShape.addRepresentation("buffer");
+}
+
+function dashed(shape, a, b, rgb, label) {
+  const n = 12;
+  for (let i = 0; i < n; i += 2) {
+    const s = i / n, e = (i + 1) / n;
+    shape.addCylinder(a.map((v, k) => v + (b[k] - v) * s), a.map((v, k) => v + (b[k] - v) * e), rgb, 0.09, label);
+  }
+  const d = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  shape.addText(a.map((v, k) => (v + b[k]) / 2), rgb, 1.2, `${d.toFixed(2)} Å`);
+}
+
+async function drawGhost() {
+  if (V.ghostShape) { V.stage.removeComponent(V.ghostShape); V.ghostShape = null; }
+  if (!$("ghost").checked) return;
+  const rows = filteredFrames();
+  const step = Math.max(1, Math.ceil(rows.length / 60));
+  const shape = new NGL.Shape("ghost");
+  for (let i = 0; i < rows.length; i += step) {
+    const f = rows[i][0];
+    const coords = await fetchCoords(f);
+    if (!coords) continue;
+    const idx = pathSceneIndices(f);
+    const rgb = hexToRgb(routeColour(rows[i][4]));
+    for (let k = 1; k < idx.length; k++) {
+      const a = idx[k - 1], b = idx[k];
+      if (a == null || b == null) continue;
+      shape.addCylinder([coords[3 * a], coords[3 * a + 1], coords[3 * a + 2]],
+        [coords[3 * b], coords[3 * b + 1], coords[3 * b + 2]], rgb, 0.06, `frame ${f}`);
+    }
+  }
+  V.ghostShape = V.stage.addComponentFromObject(shape);
+  V.ghostShape.addRepresentation("buffer", { opacity: 0.35 });
+}
+
+function drawDriverShape(coords) {
+  if (V.driverShape) { V.stage.removeComponent(V.driverShape); V.driverShape = null; }
+  if (!S.driver || !S.geometry) return;
+  const m = S.geometry.measures.find((x) => x.id === S.driver);
+  if (!m) return;
+  let ka = m.a, kb = m.b;
+  if (m.kind === "residue_pair") {
+    const k = S.geometry.frames.indexOf(S.selected);
+    if (k < 0) return;
+    [ka, kb] = m.closest_atoms[k];
+  }
+  const ia = V.keyIndex.get(ka), ib = V.keyIndex.get(kb);
+  if (ia == null || ib == null) return;
+  const shape = new NGL.Shape("driver");
+  const pt = (i) => [coords[3 * i], coords[3 * i + 1], coords[3 * i + 2]];
+  dashed(shape, pt(ia), pt(ib), [0.1, 0.45, 0.95], m.label);
+  V.driverShape = V.stage.addComponentFromObject(shape);
+  V.driverShape.addRepresentation("buffer");
+}
+
+function recentre3D(coords, pathIdx) {
+  const pts = pathIdx.filter((i) => i != null);
+  if (!pts.length) { V.stage.autoView(); return; }
+  const c = [0, 1, 2].map((k) => pts.reduce((s, i) => s + coords[3 * i + k], 0) / pts.length);
+  let r = 0;
+  for (const i of pts) r = Math.max(r, Math.hypot(coords[3 * i] - c[0], coords[3 * i + 1] - c[1], coords[3 * i + 2] - c[2]));
+  V.stage.viewerControls.center(new NGL.Vector3(...c));
+  V.stage.viewerControls.distance(Math.max(28, r * 3.2));
+}
+
+// ------------------------------------------------------------------ VMD bridge
+
+async function initVMD() {
+  const btn = $("vmd");
+  if (EMBED) { btn.style.display = "none"; $("vmdfollow-wrap").style.display = "none"; return; }
+  try {
+    S.vmd = await (await fetch("/api/vmd", { cache: "no-store" })).json();
+  } catch (e) { S.vmd = { available: false, reason: "monitor not reachable" }; }
+  btn.disabled = !S.vmd.available;
+  btn.title = S.vmd.available ? "open the selected frame in a VMD window" : S.vmd.reason;
+  if (!S.vmd.available) $("vmdmsg").textContent = "VMD: " + S.vmd.reason;
+  btn.onclick = () => vmdGoto(true);
+}
+async function vmdGoto(force) {
+  if (EMBED || !S.vmd || !S.vmd.available || S.selected == null) return;
+  if (!force && !(S.vmdOpened && $("vmdfollow").checked)) return;
+  $("vmdmsg").textContent = `VMD: going to frame ${S.selected} (the first launch loads frames and can take a minute)…`;
+  const res = await (await fetch("/api/vmd/goto", { method: "POST", body: JSON.stringify({ frame: S.selected }) })).json();
+  S.vmdOpened = res.ok;
+  $("vmdmsg").textContent = res.ok ? `VMD: showing frame ${S.selected} (${res.frames_loaded} frames loaded)` : `VMD: ${res.error || res.reason || res.reply}`;
+}
+
+// ------------------------------------------------------------------ drivers
+
+async function refreshGeometry() {
+  if (!S.state.has_coords) {
+    $("drivers-note").textContent = "Needs stored coordinates (new runs keep them; for older runs: ariadne coords RUNDIR).";
+    return;
+  }
+  if (S.geometryVersion === S.state.version && S.geometry && S.geometry.status === "ok") return;
+  const g = await fetchGeometry();
+  if (g.status === "computing" || g.status === "updating") {
+    $("drivers-note").textContent = "Measuring distances across frames…";
+    setTimeout(refreshGeometry, 2500);
+    if (g.status === "computing") return;
+  }
+  if (g.status === "no_coords") return;
+  S.geometry = g;
+  if (g.status === "ok") S.geometryVersion = S.state.version;
+  renderDrivers();
+}
+
+function renderDrivers() {
+  const g = S.geometry;
+  if (!g || !g.comparisons) return;
+  $("drivers-note").textContent = `${g.frames.length} frames with coordinates. ${g.note}`;
+  const sel = $("comparison");
+  const prev = sel.value;
+  sel.innerHTML = g.comparisons.map((c, i) => `<option value="${i}">${c.label} (${c.n_route} vs ${c.n_other})</option>`).join("");
+  if (!g.comparisons.length) {
+    $("drivers-table").innerHTML = "<p class='hint'>Not enough frames on more than one route yet.</p>";
+    return;
+  }
+  sel.value = prev && Number(prev) < g.comparisons.length ? prev : String(S.comparison < g.comparisons.length ? S.comparison : 0);
+  S.comparison = Number(sel.value);
+  sel.onchange = () => { S.comparison = Number(sel.value); renderDrivers(); };
+  const comp = g.comparisons[S.comparison];
+  const byId = new Map(g.measures.map((m) => [m.id, m]));
+  let html = "<table><tr><th>distance</th><th>separation (AUC)</th><th>route</th><th>other</th><th>rule</th></tr>";
+  for (const e of comp.ranking) {
+    const m = byId.get(e.id);
+    const rule = `${e.direction === "shorter" ? "<" : ">"} ${e.threshold.toFixed(2)} Å`;
+    html += `<tr class="row ${S.driver === e.id ? "on" : ""}" data-id="${e.id}"><td>${m.label}${m.kind === "jump" ? ` <span class="hint">(${(m.bond_type || "").replace("_", "-")} jump)</span>` : ""}</td>` +
+      `<td><span class="aucbar" style="width:${Math.round((e.auc - 0.5) * 120)}px"></span>${e.auc.toFixed(2)}</td>` +
+      `<td class="num">${e.median_route.toFixed(2)} Å</td><td class="num">${e.median_other.toFixed(2)} Å</td>` +
+      `<td>${rule} <span class="hint">(${Math.round(100 * e.sensitivity)}% / ${Math.round(100 * e.specificity)}%)</span></td></tr>`;
+  }
+  $("drivers-table").innerHTML = html + "</table>";
+  $("drivers-table").querySelectorAll("tr.row").forEach((tr) => tr.addEventListener("click", () => {
+    S.driver = S.driver === tr.dataset.id ? null : tr.dataset.id;
+    renderDrivers();
+    if (V.sceneLoaded) fetchCoords(S.selected).then((c) => { if (c) { drawDriverShape(c); } });
+  }));
+  if (!S.driver && comp.ranking.length) S.driver = comp.ranking[0].id;
+  renderDriverPlot(comp, byId.get(S.driver), comp.ranking.find((e) => e.id === S.driver));
+}
+
+function renderDriverPlot(comp, m, entry) {
+  const svg = $("driver-plot");
+  svg.innerHTML = "";
+  if (!m || !entry) return;
+  const g = S.geometry, vals = g.values[m.id];
+  const W = svg.clientWidth || 500, H = 230, mg = { l: 50, r: 10, t: 10, b: 26 };
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const v0 = Math.min(...vals), v1 = Math.max(...vals);
+  const n = S.state.run.n_frames;
+  const X = (f) => mg.l + f / Math.max(1, n - 1) * (W - mg.l - mg.r);
+  const Y = (v) => H - mg.b - (v - v0) / ((v1 - v0) || 1) * (H - mg.t - mg.b);
+  const ax = el("g", { class: "axis" }, svg);
+  for (let i = 0; i <= 4; i++) {
+    const v = v0 + i * (v1 - v0) / 4;
+    el("line", { x1: mg.l, x2: W - mg.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
+    el("text", { x: mg.l - 4, y: Y(v) + 3, "text-anchor": "end" }, ax).textContent = v.toFixed(1);
+  }
+  el("text", { x: W - mg.r, y: H - 4, "text-anchor": "end" }, ax).textContent = "frame";
+  el("text", { x: 10, y: (H - mg.b + mg.t) / 2, transform: `rotate(-90 10 ${(H - mg.b + mg.t) / 2})`, "text-anchor": "middle" }, ax).textContent = "distance (Å)";
+  el("line", { x1: mg.l, x2: W - mg.r, y1: Y(entry.threshold), y2: Y(entry.threshold), stroke: "#b4520c", "stroke-dasharray": "4 3" }, svg);
+  g.frames.forEach((f, k) => {
+    const r = g.routes[k];
+    const inRoute = r === comp.route, inOther = comp.versus == null ? !inRoute : r === comp.versus;
+    if (!inRoute && !inOther) return;
+    el("circle", { cx: X(f), cy: Y(vals[k]), r: f === S.selected ? 4.5 : 2.3,
+      fill: inRoute ? routeColour(comp.route) : "#9a968e", "fill-opacity": inRoute ? 0.9 : 0.55,
+      stroke: f === S.selected ? "#111" : "none" }, svg);
+  });
+  $("driver-caption").innerHTML = `<b>${m.label}</b>: route frames (coloured) have a median of ${entry.median_route.toFixed(2)} Å, other frames (grey) ${entry.median_other.toFixed(2)} Å. ` +
+    `The path takes this route when the distance is ${entry.direction} than ${entry.threshold.toFixed(2)} Å in ${Math.round(100 * entry.sensitivity)}% of its frames ` +
+    `(and ${Math.round(100 * entry.specificity)}% of the other frames are on the other side). Shown as a blue dashed line in 3D.`;
+}
+
+// ------------------------------------------------------------------ selection
+
+function select(frame) {
+  S.selected = frame;
+  renderStrip(); renderFrameInfo(); renderGraph(); renderCoupling();
+  if (S.geometry) renderDrivers();
+  update3D();
+  vmdGoto(false);
+}
+function step(dir) {
+  const computed = computedSorted();
+  if (!computed.length) return;
+  let i = computed.indexOf(S.selected);
+  i = i < 0 ? 0 : (i + dir + computed.length) % computed.length;
+  select(computed[i]);
+}
+function togglePlay() {
+  S.playing = !S.playing;
+  $("play").textContent = S.playing ? "❚❚" : "▶";
+  clearInterval(S.playTimer);
+  if (S.playing) S.playTimer = setInterval(() => step(1), 700);
+}
+
+function renderAll() {
+  renderHeader(); renderStrip(); renderFrameInfo(); renderGraph(); renderCoupling(); renderRoutes();
+  if (S.geometry) renderDrivers();
+}
+
+// ------------------------------------------------------------------ wiring
+
+function wire() {
+  $("strip").addEventListener("click", (evt) => { const f = stripFrameAt(evt); if (f != null) select(f); });
+  $("strip").addEventListener("mousemove", (evt) => {
+    const f = stripFrameAt(evt);
+    if (f == null) return;
+    const row = framesById().get(f);
+    const route = S.state.routes.find((r) => r.id === row[4]);
+    showTip(evt, `frame ${f}${row[1] != null ? ` · ${(row[1] / 1000).toFixed(2)} ns` : ""}<br>` +
+      (row[2] ? `log₁₀ T_DA ${Math.log10(row[2]).toFixed(2)}<br>` : ["", "no path<br>", "error<br>"][row[3]]) + (route ? route.label : ""));
+  });
+  $("strip").addEventListener("mouseleave", hideTip);
+  $("prev").onclick = () => step(-1);
+  $("next").onclick = () => step(1);
+  $("play").onclick = togglePlay;
+  $("strip-colour").onchange = (e) => { S.stripColour = e.target.value; renderStrip(); };
+  for (const [id, key] of [["mode", "mode"], ["level", "level"]]) {
+    $(id).querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+      S[key] = b.dataset.v;
+      $(id).querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      renderGraph();
+    }));
+  }
+  $("weight").onchange = (e) => { S.weight = e.target.value; renderGraph(); };
+  $("ghost").onchange = () => update3D();
+  $("recenter").onclick = async () => {
+    const c = await fetchCoords(S.selected);
+    if (c) recentre3D(c, pathSceneIndices(S.selected) || []);
+  };
+  document.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+    if (e.key === "ArrowLeft") { step(-1); e.preventDefault(); }
+    if (e.key === "ArrowRight") { step(1); e.preventDefault(); }
+    if (e.key === " ") { togglePlay(); e.preventDefault(); }
+  });
+  window.addEventListener("resize", () => renderAll());
+}
+
+async function poll(first = false) {
+  let fresh = null;
+  try { fresh = await fetchState(); } catch (e) { /* server gone: keep the last picture */ }
+  if (fresh) {
+    const hadCoords = S.state && S.state.has_coords;
+    S.state = fresh;
+    if (S.selected == null || !framesById().has(S.selected)) {
+      const done = fresh.progress.done_in_order || [];
+      S.selected = done.length ? done[0] : (fresh.frames[0] ? fresh.frames[0][0] : null);
+    }
+    renderAll();
+    if (first || (!hadCoords && fresh.has_coords)) await init3D();
+    else if (V.sceneLoaded) update3D();
+    refreshGeometry();
+  }
+  if (!EMBED && !first) return;
+}
+
+(async function main() {
+  wire();
+  await poll(true);
+  await initVMD();
+  if (!EMBED) setInterval(() => poll(false), 2000);
+})();
