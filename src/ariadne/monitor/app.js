@@ -172,6 +172,51 @@ function aggregate(rows, level, weight) {
 }
 function resKeyOf(aid) { const a = S.state.atoms[aid]; return `${a[4]}:${a[2]}`; }
 
+// ------------------------------------------------------------------ step costs
+//
+// state.step_costs[f][i] is -log10 eps of the edge ids[i] -> ids[i+1] of frame
+// f's best path (pathcore's own edge weight, so the costs add up to
+// -log10 T_DA); state.step_dists[f][i] is its length in Å. Frames without
+// coordinates, or whose costs did not reproduce T_DA, have no entry.
+
+// Fixed colour domain for -log10 eps, so colours mean the same in every run
+// (covalent 0.22; an H-bond at r0h 0.44; through-space 1.2 at 3.5 Å, 1.7 at 4.5 Å).
+const COST_DOMAIN = [0, 2];
+const COST_STOPS = [[255, 245, 200], [254, 196, 79], [236, 112, 20], [204, 46, 16], [103, 0, 13]];
+function costColour(cost) {
+  if (cost == null || !isFinite(cost)) return "#9b978f";
+  const t = Math.max(0, Math.min(1, (cost - COST_DOMAIN[0]) / (COST_DOMAIN[1] - COST_DOMAIN[0])));
+  const x = t * (COST_STOPS.length - 1), i = Math.min(COST_STOPS.length - 2, Math.floor(x)), f = x - i;
+  const c = COST_STOPS[i].map((v, k) => Math.round(v + f * (COST_STOPS[i + 1][k] - v)));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+function hasCosts() { return !!(S.state && S.state.step_costs && Object.keys(S.state.step_costs).length); }
+
+/* Steps of frame f's best path: [{k, a, b, code, cost, dist, eps, share}]
+ * with k the index of the edge's second atom (1..n-1), share = cost / total,
+ * plus total (= -log10 T_DA) and weakest (index into steps of the largest
+ * cost). Costs are null when the frame has no decomposition. */
+function frameSteps(frame) {
+  const p = S.state.paths[String(frame)];
+  if (!p) return null;
+  const [ids, codes] = p;
+  const costs = (S.state.step_costs || {})[String(frame)] || null;
+  const dists = (S.state.step_dists || {})[String(frame)] || null;
+  const steps = [];
+  let total = 0, weakest = -1;
+  for (let k = 1; k < ids.length; k++) {
+    const cost = costs ? costs[k - 1] : null;
+    steps.push({ k, a: ids[k - 1], b: ids[k], code: codes[k], cost,
+      dist: dists ? dists[k - 1] : null, eps: cost == null ? null : 10 ** -cost, share: null });
+    if (cost != null) {
+      total += cost;
+      if (weakest < 0 || cost > steps[weakest].cost) weakest = steps.length - 1;
+    }
+  }
+  if (costs) for (const s of steps) s.share = total > 0 ? s.cost / total : null;
+  return { steps, total: costs ? total : null, weakest: costs ? weakest : -1, hasCosts: !!costs };
+}
+
 // ------------------------------------------------------------------ header
 
 function renderHeader() {
@@ -497,6 +542,12 @@ function renderGraph() {
   const span = document.createElement("span");
   span.textContent = super_ ? "Darker and thicker = jump used in more frames" : "Coloured = the selected frame's path (VMD colours); grey = every jump seen";
   legend.appendChild(span);
+}
+
+// ------------------------------------------------------------------ decay ladder
+
+function renderLadder() {
+  /* filled in below */
 }
 
 // ------------------------------------------------------------------ coupling plot
@@ -939,7 +990,7 @@ function renderDriverPlot(comp, m, entry) {
 
 function select(frame) {
   S.selected = frame;
-  renderStrip(); renderFrameInfo(); renderGraph(); renderCoupling();
+  renderStrip(); renderFrameInfo(); renderGraph(); renderLadder(); renderCoupling();
   if (S.geometry) renderDrivers();
   update3D();
   vmdGoto(false);
@@ -959,7 +1010,7 @@ function togglePlay() {
 }
 
 function renderAll() {
-  renderHeader(); renderStrip(); renderFrameInfo(); renderGraph(); renderCoupling(); renderRoutes();
+  renderHeader(); renderStrip(); renderFrameInfo(); renderGraph(); renderLadder(); renderCoupling(); renderRoutes();
   if (S.geometry) renderDrivers();
 }
 

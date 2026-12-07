@@ -12,10 +12,13 @@ import math
 from pathlib import Path
 
 from . import viewconfig, writer
-from .geometry import atom_key, residue_key
+from .geometry import atom_key, distance, read_scene, residue_key
 from .parse import STATUS_OK
 
-__all__ = ["VMD_RGB", "vmd_hex", "load_state", "route_signature", "run_version"]
+__all__ = [
+    "VMD_RGB", "vmd_hex", "load_state", "route_signature", "run_version",
+    "coupling_params", "step_cost", "path_step_costs",
+]
 
 # VMD's default colour table (`colorinfo rgb`), so the dashboard draws paths
 # in the same colours `ariadne view` uses.
@@ -36,6 +39,57 @@ VMD_RGB = {
 
 _BOND_CODE = {"covalent": "c", "hbond": "h", "through_space": "t", "": "-"}
 _STATUS_CODE = {"ok": 0, "no_path": 1, "error": 2}
+
+
+# ---- per-step coupling decomposition --------------------------------------
+#
+# pathcore (calcoupling.cpp) gives every edge a decay factor
+#     eps = eps0 * exp(-beta * (r - r0))
+# and minimises sum(-log10 eps) = -log10 T_DA along the path.  Covalent edges
+# use (epsc, 0, 0), i.e. a constant factor; hydrogen bonds use
+# (epsh, exph, r0h) and through-space contacts (epsts, expts, r0ts), with r the
+# heavy-atom distance.  The parameters are the ones ARIADNE passed to pathcore,
+# read back from run.json, so the decomposition matches the run exactly.
+
+# A path whose step costs do not add up to -log10 T_DA within this tolerance
+# is not decomposed (coordinates are float32 and T_DA is written with six
+# significant digits; on the 1KBI runs the largest residual is 1e-5).
+COST_TOLERANCE = 1e-3
+
+_LN10 = math.log(10.0)
+
+
+def coupling_params(params: dict) -> dict | None:
+    """Per-bond-type (eps0, beta, r0) from run.json params, or None if absent."""
+    try:
+        return {
+            "c": (float(params["epsc"]), 0.0, 0.0),
+            "h": (float(params["epsh"]), float(params["exph"]), float(params["r0h"])),
+            "t": (float(params["epsts"]), float(params["expts"]), float(params["r0ts"])),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def step_cost(code: str, r: float, cp: dict) -> float:
+    """-log10 of one edge's decay factor."""
+    eps0, beta, r0 = cp[code]
+    return -math.log10(eps0) + beta * (r - r0) / _LN10
+
+
+def path_step_costs(keys, codes: str, coords, index: dict, cp: dict):
+    """Distances and costs of steps i-1 -> i (i >= 1), or None if an atom is
+    missing from the coordinate store or a bond type is unknown."""
+    dists, costs = [], []
+    for i in range(1, len(keys)):
+        a, b = index.get(keys[i - 1]), index.get(keys[i])
+        code = codes[i]
+        if a is None or b is None or code not in cp:
+            return None
+        r = distance(coords, a, b)
+        dists.append(r)
+        costs.append(step_cost(code, r, cp))
+    return dists, costs
 
 
 def vmd_hex(name: str) -> str:
@@ -204,6 +258,44 @@ def load_state(outdir: Path) -> dict:
 
     params = run.get("params", {})
     coords_dir = outdir / "coords"
+
+    # ---- per-step costs -----------------------------------------------------
+    cp = coupling_params(params)
+    step_dists: dict[str, list[float]] = {}
+    step_costs: dict[str, list[float]] = {}
+    check = {"n_paths": len(paths), "n_decomposed": 0, "n_rejected": 0,
+             "n_no_coords": 0, "max_abs_residual": None,
+             "tolerance": COST_TOLERANCE}
+    scene = read_scene(coords_dir) if cp is not None else None
+    if scene is not None:
+        available = set(scene.frames())
+        worst = 0.0
+        for fkey, (ids, codes) in paths.items():
+            frame = int(fkey)
+            t_da = by_frame[frame].t_da
+            if frame not in available or not t_da or t_da <= 0:
+                check["n_no_coords"] += 1
+                continue
+            try:
+                coords = scene.read(frame)
+            except (OSError, ValueError):
+                check["n_no_coords"] += 1
+                continue
+            got = path_step_costs([atoms[i][0] for i in ids], codes, coords,
+                                  scene.index, cp)
+            if got is None:
+                check["n_no_coords"] += 1
+                continue
+            dists, costs = got
+            residual = abs(sum(costs) + math.log10(t_da))
+            worst = max(worst, residual)
+            if residual > COST_TOLERANCE:
+                check["n_rejected"] += 1
+                continue
+            step_dists[fkey] = [round(d, 3) for d in dists]
+            step_costs[fkey] = [round(c, 4) for c in costs]
+            check["n_decomposed"] += 1
+        check["max_abs_residual"] = round(worst, 6)
     return {
         "version": run_version(outdir),
         "run": {
@@ -223,6 +315,10 @@ def load_state(outdir: Path) -> dict:
             },
             "view_radius": view.view_radius,
             "context_radius": view.view_context_radius,
+            "coupling_params": (
+                {k: list(v) for k, v in cp.items()} if cp is not None else None
+            ),
+            "cost_check": check,
         },
         "progress": {k: v for k, v in progress.items()
                      if k not in ("frame_finished_at",)},
@@ -231,6 +327,11 @@ def load_state(outdir: Path) -> dict:
         "residues": residues,
         "frames": frames_table,
         "paths": paths,
+        # step_costs[f][i] / step_dists[f][i]: -log10 eps and distance (Å) of
+        # the edge paths[f][0][i] -> paths[f][0][i+1]; frames whose costs do
+        # not reproduce T_DA are left out.
+        "step_costs": step_costs,
+        "step_dists": step_dists,
         "routes": routes,
         "has_coords": (coords_dir / "scene.pdb").exists(),
     }
