@@ -546,7 +546,7 @@ function stepTip(s, fp) {
     `<br>distance ${s.dist == null ? "–" : s.dist.toFixed(2) + " Å"}` +
     `<br>ε = ${fmtEps(s.eps)} · cost −log₁₀ ε = ${s.cost.toFixed(3)}` +
     `<br>${(100 * s.share).toFixed(1)}% of −log₁₀ T_DA (${fp.fs.total.toFixed(2)})` +
-    `<br>log₁₀ T_DA after this step: ${fmtNeg(s.run)}` +
+    `<br>running log₁₀ T_DA after this step: ${fmtNeg(s.run)}` +
     (s.weakest ? `<br><b>bottleneck</b>: the largest single-step cost on this path` : "") +
     `<br><i>click to highlight in 3D</i>`;
 }
@@ -643,7 +643,7 @@ function renderGraph() {
       const key = `${e.a}>${e.b}`;
       if (super_) {
         const width = 1 + 6.5 * rel;
-        const opacity = superCosts ? 0.3 + 0.7 * Math.sqrt(rel) : 0.1 + 0.9 * Math.sqrt(rel);
+        const opacity = superCosts ? 0.2 + 0.8 * Math.sqrt(rel) : 0.1 + 0.9 * Math.sqrt(rel);
         if (S.highlightEdge === key) {
           el("path", { d, fill: "none", stroke: "#ff2d55", "stroke-width": width + 6, "stroke-linecap": "round" }, edgeLayer);
         }
@@ -753,9 +753,11 @@ function renderGraph() {
         let html = `<b>${atomLabel(id)}</b><br>on the path in ${(100 * frac).toFixed(1)}% of shown frames`;
         if (fp && on) {
           const k = fp.fs.steps.findIndex((s) => s.b === id);
-          html += k < 0 ? `<br>frame ${S.selected}: donor atom` :
-            (fp.fs.steps[k].run != null ? `<br>frame ${S.selected}: log₁₀ T_DA from the donor to here ${fmtNeg(fp.fs.steps[k].run)}` : "");
-          if (k === fp.fs.steps.length - 1) html += " (acceptor)";
+          const role = k < 0 ? "donor" : (k === fp.fs.steps.length - 1 ? "acceptor" : `atom ${k + 1} of ${fp.n + 1}`);
+          html += `<br>frame ${S.selected}: ${role} on its best path`;
+          if (k >= 0 && fp.fs.steps[k].run != null) {
+            html += `<br>log₁₀ of the ε product from the donor to here: ${fmtNeg(fp.fs.steps[k].run)}`;
+          }
         }
         showTip(evt, html);
       });
