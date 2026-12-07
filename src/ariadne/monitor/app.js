@@ -20,6 +20,7 @@ const S = {
   window: null,            // [t0_ps, t1_ps] or null
   routeFilter: null,       // route id or null
   highlightEdge: null,     // "a>b" atom ids
+  pathOnly: true,          // graph, selected-frame mode: hide what the frame's path does not visit
   playing: false, playTimer: null,
   stripColour: "route",
   scene: null, sceneKeyIndex: null, coordsCache: new Map(),
@@ -140,18 +141,24 @@ function filteredFrames() {
 }
 
 /* Aggregate jumps over a set of frames. Returns {edges: Map(key -> {...}),
- * nodes: Map(id -> weight), total}. Keys are "a>b" for atoms, residues keys
- * "ra>rb" for the residue level. */
+ * nodes: Map(id -> weight), total, nFrames}. Keys are "a>b>code" for atoms,
+ * residue keys "ra>rb>code" for the residue level (code of the crossing step).
+ * Per edge, cost statistics over the frames that used it and have per-step
+ * costs: cs / cw is the (weighted) mean -log10 eps, i.e. the log of the
+ * geometric-mean eps; cmin / cmax the range; nc the number of such frames. At
+ * the residue level an edge's cost is that of its crossing step (averaged if a
+ * frame crosses the same way twice). */
 function aggregate(rows, level, weight) {
   const edges = new Map(), nodes = new Map();
-  let total = 0;
+  let total = 0, nFrames = 0;
   for (const row of rows) {
     const p = S.state.paths[String(row[0])];
     if (!p) continue;
     const w = weight === "t2" ? (row[2] || 0) ** 2 : 1;
-    total += w;
+    total += w; nFrames += 1;
     const [ids, codes] = p;
-    const seenNodes = new Set(), seenEdges = new Set();
+    const costs = (S.state.step_costs || {})[String(row[0])] || null;
+    const seenNodes = new Set(), seenEdges = new Set(), frameCost = new Map();
     for (let k = 0; k < ids.length; k++) {
       const node = level === "atom" ? ids[k] : resKeyOf(ids[k]);
       if (!seenNodes.has(node)) { seenNodes.add(node); nodes.set(node, (nodes.get(node) || 0) + w); }
@@ -159,16 +166,29 @@ function aggregate(rows, level, weight) {
       let a = level === "atom" ? ids[k - 1] : resKeyOf(ids[k - 1]);
       let b = node;
       if (level === "residue" && a === b) continue;
-      const key = `${a}>${b}>${level === "atom" ? codes[k] : codes[k]}`;
+      const key = `${a}>${b}>${codes[k]}`;
+      if (costs) {
+        const fc = frameCost.get(key) || [0, 0];
+        fc[0] += costs[k - 1]; fc[1] += 1;
+        frameCost.set(key, fc);
+      }
       if (seenEdges.has(key)) continue;
       seenEdges.add(key);
       let e = edges.get(key);
-      if (!e) { e = { a, b, code: codes[k], w: 0, n: 0, logs: [] }; edges.set(key, e); }
+      if (!e) {
+        e = { a, b, code: codes[k], w: 0, n: 0, logs: [], cw: 0, cs: 0, nc: 0, cmin: Infinity, cmax: -Infinity };
+        edges.set(key, e);
+      }
       e.w += w; e.n += 1;
       if (row[2]) e.logs.push(Math.log10(row[2]));
     }
+    for (const [key, [sum, n]] of frameCost) {
+      const e = edges.get(key), c = sum / n;
+      e.cw += w; e.cs += w * c; e.nc += 1;
+      e.cmin = Math.min(e.cmin, c); e.cmax = Math.max(e.cmax, c);
+    }
   }
-  return { edges, nodes, total };
+  return { edges, nodes, total, nFrames };
 }
 function resKeyOf(aid) { const a = S.state.atoms[aid]; return `${a[4]}:${a[2]}`; }
 
@@ -341,9 +361,12 @@ function renderFrameInfo() {
 
 // ------------------------------------------------------------------ graph layout
 
+const ATOM_DX = 28;      // atom column spacing, room for 9.5 px atom names
+const ATOM_FONT = 9.5;
+
 function layout() {
   const st = S.state;
-  const W = Math.max(600, $("graph").clientWidth || 800);
+  const W = Math.max(600, $("graph").parentNode.clientWidth || 800);
   const atomsByRes = new Map();
   st.atoms.forEach((a, id) => {
     const k = `${a[4]}:${a[2]}`;
@@ -360,8 +383,8 @@ function layout() {
   for (const r of st.residues) {
     const n = (atomsByRes.get(r.key) || []).length;
     const cols = n > 9 ? Math.ceil(n / 2) : n;
-    const w = S.level === "atom" ? Math.max(58, cols * 21 + 14) : 74;
-    const h = S.level === "atom" ? (n > 9 ? 58 : 44) : 34;
+    const w = S.level === "atom" ? Math.max(58, cols * ATOM_DX + 12) : 78;
+    const h = S.level === "atom" ? (n > 9 ? 66 : 46) : 38;
     const box = { key: r.key, r, w, h, n, cols, x: 0, y: H / 2 + r.lane * laneH - h / 2 };
     boxes.set(r.key, box);
     if (!perLane.has(r.lane)) perLane.set(r.lane, []);
@@ -384,7 +407,7 @@ function layout() {
     ids.forEach((id, i) => {
       const row = b.n > 9 ? Math.floor(i / b.cols) : 0;
       const col = b.n > 9 ? i % b.cols : i;
-      atomPos.set(id, { x: b.x + 14 + col * 21, y: b.y + (b.n > 9 ? 26 + row * 20 : 28) });
+      atomPos.set(id, { x: b.x + 6 + ATOM_DX / 2 + col * ATOM_DX, y: b.y + 27 + row * 22 });
     });
   }
   return { W: maxRight, H, boxes, atomPos, atomsByRes };
@@ -396,58 +419,220 @@ function nodePoint(L, node) {
   return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
 }
 
-function edgePath(L, e, bend) {
+/* Quadratic Bézier of a drawn edge: {p, c, q} (start, control, end). */
+function edgeGeom(L, e, bend) {
   const p = nodePoint(L, e.a), q = nodePoint(L, e.b);
   if (!p || !q) return null;
   const sameRes = S.level === "atom" && resKeyOf(e.a) === resKeyOf(e.b);
   if (sameRes && Math.abs(p.y - q.y) < 1) {
-    const mx = (p.x + q.x) / 2, my = p.y - 10 - Math.min(14, Math.abs(q.x - p.x) / 4);
-    return `M${p.x},${p.y} Q${mx},${my} ${q.x},${q.y}`;
+    return { p, q, c: { x: (p.x + q.x) / 2, y: p.y - 10 - Math.min(14, Math.abs(q.x - p.x) / 4) } };
   }
   const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
   const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1;
+  // edges between atoms on one row bend more, so they do not run over the atoms between
+  // (upwards, away from the atom names; parallel edges keep their own side)
+  if (S.level === "atom" && Math.abs(dy) < 4) {
+    const up = dx > 0 ? -1 : 1;
+    bend = (bend < 0 ? -up : up) * (Math.abs(bend) < 1 ? 1.6 : Math.abs(bend) + 1.2);
+  }
   const off = bend * Math.min(40, len / 5);
-  return `M${p.x},${p.y} Q${mx - dy / len * off},${my + dx / len * off} ${q.x},${q.y}`;
+  return { p, q, c: { x: mx - dy / len * off, y: my + dx / len * off } };
+}
+
+function edgePath(L, e, bend) {
+  const g = edgeGeom(L, e, bend);
+  return g && `M${g.p.x},${g.p.y} Q${g.c.x},${g.c.y} ${g.q.x},${g.q.y}`;
+}
+
+/* Midpoint of the curve, and the unit normal pointing to its outer (bulging) side. */
+function edgeMid(g) {
+  const m = { x: (g.p.x + 2 * g.c.x + g.q.x) / 4, y: (g.p.y + 2 * g.c.y + g.q.y) / 4 };
+  let nx = g.c.x - m.x, ny = g.c.y - m.y, n = Math.hypot(nx, ny);
+  if (n < 0.5) {
+    const dx = g.q.x - g.p.x, dy = g.q.y - g.p.y, len = Math.hypot(dx, dy) || 1;
+    nx = dy / len; ny = -dx / len;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+  } else { nx /= n; ny /= n; }
+  return { m, n: { x: nx, y: ny }, len: Math.hypot(g.q.x - g.p.x, g.q.y - g.p.y) };
+}
+
+/* The same curve as two halves, so that marker-mid puts the arrow at its middle. */
+function splitEdgePath(g) {
+  const { m } = edgeMid(g);
+  const c1 = { x: (g.p.x + g.c.x) / 2, y: (g.p.y + g.c.y) / 2 };
+  const c2 = { x: (g.c.x + g.q.x) / 2, y: (g.c.y + g.q.y) / 2 };
+  return `M${g.p.x},${g.p.y} Q${c1.x},${c1.y} ${m.x},${m.y} Q${c2.x},${c2.y} ${g.q.x},${g.q.y}`;
+}
+
+// Stroke width of a path step: grows with its cost, so weak links are fat.
+function costWidth(cost) { return cost == null ? 3.2 : 2 + 2.4 * Math.min(3, Math.max(0, cost)); }
+// Bond-type dash pattern scaled with the stroke width (round caps for dots).
+function dashFor(code, w) {
+  if (code === "h") return `${(1.6 * w).toFixed(1)} ${(2.2 * w).toFixed(1)}`;
+  if (code === "t") return `0.01 ${(1.9 * w).toFixed(1)}`;
+  return "";
+}
+function fmtEps(eps) { return eps == null ? "–" : (eps >= 1e-3 ? eps.toPrecision(3) : eps.toExponential(2)); }
+function fmtNeg(v) { return (v < 0 ? "−" : "") + Math.abs(v).toFixed(2); }
+
+function arrowMarker(defs, id, fill, size) {
+  const m = el("marker", { id, viewBox: "0 0 10 10", refX: 5, refY: 5, markerUnits: "userSpaceOnUse",
+    markerWidth: size, markerHeight: size, orient: "auto" }, defs);
+  el("path", { d: "M1,1.2 L9,5 L1,8.8 Z", fill, stroke: "#1d1d1f", "stroke-width": 1.1, "stroke-linejoin": "round" }, m);
+  return `url(#${id})`;
+}
+
+function graphText(parent, x, y, text, attrs = {}) {
+  const t = el("text", { x, y, "text-anchor": "middle", "dominant-baseline": "central", ...attrs }, parent);
+  t.textContent = text;
+  return t;
+}
+
+/* Rounded label with a leader line to (ax, ay); kept inside the drawing. */
+function graphBadge(parent, L, ax, ay, x, y, text) {
+  const g = el("g", { class: "badge" }, parent);
+  const line = el("line", { x1: ax, y1: ay, stroke: "#67000d", "stroke-width": 1.2 }, g);
+  const rect = el("rect", { rx: 4, fill: "#67000d" }, g);
+  const t = graphText(g, 0, 0, text, { "font-size": 10.5, "font-weight": 600, fill: "#fff" });
+  const w = t.getComputedTextLength() + 12, h = 17;
+  x = Math.max(w / 2 + 2, Math.min(L.W - w / 2 - 2, x));
+  y = Math.max(h / 2 + 2, Math.min(L.H - h / 2 - 2, y));
+  t.setAttribute("x", x); t.setAttribute("y", y + 0.5);
+  rect.setAttribute("x", x - w / 2); rect.setAttribute("y", y - h / 2);
+  rect.setAttribute("width", w); rect.setAttribute("height", h);
+  line.setAttribute("x2", x); line.setAttribute("y2", y);
+  return g;
+}
+
+function setHighlight(key) {
+  S.highlightEdge = S.highlightEdge === key ? null : key;
+  renderGraph(); renderLadder(); update3D();
+}
+
+/* The selected frame's path at the current level. Atom level: every step.
+ * Residue level: the steps whose endpoints are in different residues (an
+ * inter-residue edge costs its crossing step), plus per residue the steps
+ * inside it. Each step carries `run`, log10 T_DA after it. */
+function framePathAtLevel(frame) {
+  const fs = frameSteps(frame);
+  if (!fs) return null;
+  let run = 0;
+  for (const s of fs.steps) { if (s.cost != null) run -= s.cost; s.run = fs.hasCosts ? run : null; }
+  const weakK = fs.weakest >= 0 ? fs.steps[fs.weakest].k : -1;
+  const edges = [], intra = new Map(), nodes = new Set();
+  for (const s of fs.steps) {
+    const na = S.level === "atom" ? s.a : resKeyOf(s.a), nb = S.level === "atom" ? s.b : resKeyOf(s.b);
+    nodes.add(na); nodes.add(nb);
+    if (na === nb && S.level === "residue") {
+      let r = intra.get(na);
+      if (!r) { r = { n: 0, cost: 0, codes: { c: 0, h: 0, t: 0 }, steps: [] }; intra.set(na, r); }
+      r.n += 1; r.codes[s.code] = (r.codes[s.code] || 0) + 1; r.steps.push(s);
+      if (s.cost != null) r.cost += s.cost;
+      continue;
+    }
+    edges.push({ ...s, na, nb, weakest: s.k === weakK });
+  }
+  return { fs, edges, intra, nodes, weakK, n: fs.steps.length };
+}
+
+function stepTip(s, fp) {
+  const head = `<b>${atomLabel(s.a)} → ${atomLabel(s.b)}</b> · ${BOND_NAME[s.code].replace("_", "-")}` +
+    ` · step ${s.k} of ${fp.n}` +
+    (S.level === "residue" ? `<br>crossing step ${resLabel(resKeyOf(s.a))} → ${resLabel(resKeyOf(s.b))}` : "");
+  if (s.cost == null) {
+    return head + `<br><i>no per-step cost for this frame (no coordinates)</i><br><i>click to highlight in 3D</i>`;
+  }
+  return head +
+    `<br>distance ${s.dist == null ? "–" : s.dist.toFixed(2) + " Å"}` +
+    `<br>ε = ${fmtEps(s.eps)} · cost −log₁₀ ε = ${s.cost.toFixed(3)}` +
+    `<br>${(100 * s.share).toFixed(1)}% of −log₁₀ T_DA (${fp.fs.total.toFixed(2)})` +
+    `<br>running log₁₀ T_DA after this step: ${fmtNeg(s.run)}` +
+    (s.weakest ? `<br><b>bottleneck</b>: the largest single-step cost on this path` : "") +
+    `<br><i>click to highlight in 3D</i>`;
 }
 
 function renderGraph() {
   const svg = $("graph");
   svg.innerHTML = "";
   const st = S.state;
+  const super_ = S.mode === "super";
+  $("pathonly").disabled = super_;
   if (!st.residues.length) {
     el("text", { x: 20, y: 40, fill: "#6b6b70" }, svg).textContent = "No pathway computed yet.";
+    renderGraphLegend(false, false, false);
     return;
   }
   const L = layout();
   svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
-  svg.style.height = Math.min(620, Math.max(200, svg.clientWidth * L.H / L.W)) + "px";
+  // A drawing that would shrink below ~90 % is shown at full size in a
+  // scrolling box instead, so that labels stay readable.
+  const wrap = svg.parentNode, avail = wrap.clientWidth || L.W;
+  const fits = L.W <= avail * 1.1 && avail * L.H / L.W <= 620 / 0.9;
+  wrap.classList.toggle("scroll", !fits);
+  if (fits) {
+    svg.style.width = "";
+    svg.style.height = Math.min(620, Math.max(200, avail * L.H / L.W)) + "px";
+  } else {
+    svg.style.width = L.W + "px";
+    svg.style.height = L.H + "px";
+  }
+  const defs = el("defs", {}, svg);
   const rows = filteredFrames();
   const agg = aggregate(rows, S.level, S.weight);
   const ink = "#1d1d1f";
 
-  // residue boxes
+  const frameRow = S.selected != null ? framesById().get(S.selected) : null;
+  const fp = !super_ && frameRow && st.paths[String(frameRow[0])] ? framePathAtLevel(frameRow[0]) : null;
+  const costed = !!(fp && fp.fs.hasCosts);
+  const pathOnly = !!(fp && S.pathOnly);
+  const pathRes = new Set(fp ? fp.fs.steps.flatMap((s) => [resKeyOf(s.a), resKeyOf(s.b)]) : []);
+  const pathAtoms = new Set(fp ? fp.fs.steps.flatMap((s) => [s.a, s.b]) : []);
+  const usedRes = new Set([...agg.nodes.keys()].map((n) => (S.level === "atom" ? resKeyOf(n) : n)));
+
+  // residue boxes (positions never depend on the toggle, so frames do not reflow);
+  // their names go on a layer above the edges
+  const boxLayer = el("g", {}, svg), edgeLayer = el("g", {}, svg), boxText = el("g", { class: "boxtext" }, svg);
   for (const b of L.boxes.values()) {
-    const g = el("g", {}, svg);
+    const onPath = pathRes.has(b.key);
+    if (pathOnly && !onPath) continue;
+    const g = el("g", { class: "resbox" }, boxLayer);
+    const tg = el("g", {}, boxText);
+    if (!usedRes.has(b.key) && !onPath) { g.setAttribute("opacity", 0.35); tg.setAttribute("opacity", 0.35); }
     const visits = S.level === "residue" ? (agg.nodes.get(b.key) || 0) / (agg.total || 1) : 0;
     el("rect", {
       x: b.x, y: b.y, width: b.w, height: b.h, rx: 7,
-      fill: S.level === "residue" ? `rgba(29,29,31,${0.04 + 0.5 * visits})` : "#faf9f6",
-      stroke: "#cfccc5",
+      fill: S.level === "residue" && !fp ? `rgba(29,29,31,${0.04 + 0.3 * visits})` : (onPath && fp ? "#f4f1ea" : "#faf9f6"),
+      stroke: onPath && fp ? "#a9a59c" : "#cfccc5",
     }, g);
-    const label = el("text", { x: b.x + 7, y: b.y + 12, "font-size": 11, "font-weight": 600, fill: "#444" }, g);
+    const label = el("text", { x: b.x + 7, y: b.y + 13, "font-size": 11, "font-weight": 600, fill: "#333" }, tg);
     label.textContent = `${b.r.resname}${b.r.resid}`;
+    const inside = fp && costed && S.level === "residue" ? fp.intra.get(b.key) : null;
+    if (inside) {
+      const t = el("text", { x: b.x + 7, y: b.y + b.h - 6, "font-size": 10, fill: "#555" }, tg);
+      t.textContent = `inside ${inside.cost.toFixed(2)}`;
+    }
     g.addEventListener("mousemove", (evt) => {
       const n = agg.nodes.get(b.key);
-      showTip(evt, `<b>${b.r.resname}${b.r.resid}</b> (segid ${b.r.segid})` +
-        (S.level === "residue" && n ? `<br>on the path in ${(100 * n / agg.total).toFixed(1)}% of shown frames` : ""));
+      let html = `<b>${b.r.resname}${b.r.resid}</b> (segid ${b.r.segid})`;
+      if (S.level === "residue" && n) html += `<br>on the path in ${(100 * n / agg.total).toFixed(1)}% of shown frames`;
+      const r = fp && S.level === "residue" ? fp.intra.get(b.key) : null;
+      if (fp && S.level === "residue" && onPath) {
+        if (!r) html += `<br>frame ${S.selected}: no step inside this residue`;
+        else {
+          const kinds = Object.entries(r.codes).filter(([, v]) => v).map(([c, v]) => `${v} ${BOND_NAME[c].replace("_", "-")}`).join(", ");
+          html += `<br>frame ${S.selected}: ${r.n} step(s) inside this residue (${kinds})`;
+          if (costed) {
+            html += `<br>Σ −log₁₀ ε inside = ${r.cost.toFixed(3)} (ε product ${fmtEps(10 ** -r.cost)})` +
+              `<br>${(100 * r.cost / fp.fs.total).toFixed(1)}% of −log₁₀ T_DA (${fp.fs.total.toFixed(2)})`;
+          }
+        }
+      }
+      showTip(evt, html);
     });
     g.addEventListener("mouseleave", hideTip);
   }
 
-  const edgeLayer = el("g", {}, svg);
   const maxW = Math.max(...[...agg.edges.values()].map((e) => e.w), 1e-300);
-  const frameRow = S.selected != null ? framesById().get(S.selected) : null;
-  const framePath = frameRow ? st.paths[String(frameRow[0])] : null;
 
   // bend parallel edges between the same pair
   const pairCount = new Map();
@@ -458,90 +643,235 @@ function renderGraph() {
     pairCount.set(pk, k + 1);
     e.bend = k === 0 ? 0.35 : (k % 2 ? -1 : 1) * (0.35 + 0.5 * Math.ceil(k / 2));
   }
-  const super_ = S.mode === "super";
-  for (const e of edges) {
-    const d = edgePath(L, e, e.bend);
-    if (!d) continue;
-    const frac = e.w / (agg.total || 1);
-    const rel = e.w / maxW;
-    const opacity = super_ ? 0.1 + 0.9 * Math.sqrt(rel) : 0.12;
-    const width = super_ ? 1 + 6.5 * rel : 1.2;
-    const path = el("path", {
-      d, fill: "none", stroke: super_ ? ink : "#9b978f",
-      "stroke-opacity": opacity, "stroke-width": width,
-      "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
-    }, edgeLayer);
-    const key = `${e.a}>${e.b}`;
-    if (S.highlightEdge === key) { path.setAttribute("stroke", "#b4520c"); path.setAttribute("stroke-opacity", 1); }
-    const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": 10 }, edgeLayer);
-    hit.style.cursor = "pointer";
-    hit.addEventListener("mousemove", (evt) => {
-      const mean = e.logs.length ? (e.logs.reduce((a, b) => a + b, 0) / e.logs.length).toFixed(2) : "–";
-      const a = S.level === "atom" ? atomLabel(e.a) : resLabel(e.a);
-      const b = S.level === "atom" ? atomLabel(e.b) : resLabel(e.b);
-      showTip(evt, `<b>${a} → ${b}</b> · ${BOND_NAME[e.code].replace("_", "-")}<br>` +
-        `${e.n} frame(s)${S.weight === "t2" ? `, ${(100 * frac).toFixed(1)}% of ΣT_DA²` : ` (${(100 * frac).toFixed(1)}% of shown)`}` +
-        `<br>mean log₁₀ T_DA of those frames: ${mean}<br><i>click to highlight in 3D</i>`);
-    });
-    hit.addEventListener("mouseleave", hideTip);
-    hit.addEventListener("click", () => {
-      S.highlightEdge = S.highlightEdge === key ? null : key;
-      renderGraph(); update3D();
-    });
+  const superCosts = super_ && hasCosts();
+  if (!pathOnly) {
+    for (const e of edges) {
+      const d = edgePath(L, e, e.bend);
+      if (!d) continue;
+      const frac = e.w / (agg.total || 1);
+      const rel = e.w / maxW;
+      const mean = e.cw > 0 ? e.cs / e.cw : null;
+      const key = `${e.a}>${e.b}`;
+      if (super_) {
+        const width = 1 + 6.5 * rel;
+        const opacity = superCosts ? 0.2 + 0.8 * Math.sqrt(rel) : 0.1 + 0.9 * Math.sqrt(rel);
+        if (S.highlightEdge === key) {
+          el("path", { d, fill: "none", stroke: "#ff2d55", "stroke-width": width + 6, "stroke-linecap": "round" }, edgeLayer);
+        }
+        if (superCosts) {
+          el("path", { d, fill: "none", stroke: ink, "stroke-opacity": opacity * 0.75, "stroke-width": width + 1.6,
+            "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round" }, edgeLayer);
+        }
+        el("path", {
+          d, fill: "none", stroke: superCosts ? costColour(mean) : ink,
+          "stroke-opacity": superCosts ? Math.min(1, opacity + 0.2) : opacity, "stroke-width": width,
+          "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
+        }, edgeLayer);
+      } else {
+        el("path", {
+          d, fill: "none", stroke: S.highlightEdge === key ? "#ff2d55" : "#9b978f",
+          "stroke-opacity": S.highlightEdge === key ? 1 : 0.14, "stroke-width": S.highlightEdge === key ? 2.5 : 1.2,
+          "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
+        }, edgeLayer);
+      }
+      const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": 10, class: super_ ? "hit-path" : "hit-bg" }, edgeLayer);
+      hit.style.cursor = "pointer";
+      hit.addEventListener("mousemove", (evt) => {
+        const meanLog = e.logs.length ? (e.logs.reduce((a, b) => a + b, 0) / e.logs.length).toFixed(2) : "–";
+        const a = S.level === "atom" ? atomLabel(e.a) : resLabel(e.a);
+        const b = S.level === "atom" ? atomLabel(e.b) : resLabel(e.b);
+        let html = `<b>${a} → ${b}</b> · ${BOND_NAME[e.code].replace("_", "-")}` +
+          (S.level === "residue" ? " (crossing step)" : "") +
+          `<br>used in ${e.n} of ${agg.nFrames} shown frame(s) (${(100 * e.n / (agg.nFrames || 1)).toFixed(1)}%)` +
+          (S.weight === "t2" ? `, ${(100 * frac).toFixed(1)}% of ΣT_DA²` : "");
+        if (e.nc) {
+          html += `<br>${S.weight === "t2" ? "T_DA²-weighted mean" : "mean"} cost when used: −log₁₀ ε = ${mean == null ? "–" : mean.toFixed(3)}` +
+            (mean == null ? "" : ` (ε ${fmtEps(10 ** -mean)}, geometric mean)`) +
+            `<br>range ${e.cmin.toFixed(3)}–${e.cmax.toFixed(3)} over ${e.nc} frame(s)` +
+            (e.nc < e.n ? ` (no cost data for ${e.n - e.nc})` : "") +
+            `<br><i>conditional on being used: frames that avoid this jump do not count</i>`;
+        } else if (hasCosts()) html += `<br>no per-step cost data for these frames`;
+        html += `<br>mean log₁₀ T_DA of those frames: ${meanLog}<br><i>click to highlight in 3D</i>`;
+        showTip(evt, html);
+      });
+      hit.addEventListener("mouseleave", hideTip);
+      hit.addEventListener("click", () => setHighlight(key));
+    }
   }
 
-  // selected frame on top
-  if (!super_ && framePath) {
-    const [ids, codes] = framePath;
-    const c = st.run.colors, col = { c: c.covalent, h: c.hbond, t: c.through_space };
-    for (let k = 1; k < ids.length; k++) {
-      let a = ids[k - 1], b = ids[k];
-      if (S.level === "residue") { a = resKeyOf(a); b = resKeyOf(b); if (a === b) continue; }
-      const e = agg.edges.get(`${a}>${b}>${codes[k]}`) || { a, b, code: codes[k], bend: 0.35 };
-      const d = edgePath(L, e, e.bend || 0.35);
-      if (!d) continue;
-      el("path", { d, fill: "none", stroke: "#1d1d1f", "stroke-width": 5.5, "stroke-linecap": "round",
-        "stroke-dasharray": DASH[codes[k]] || "" }, edgeLayer);
-      el("path", { d, fill: "none", stroke: col[codes[k]], "stroke-width": 3.2, "stroke-linecap": "round",
-        "stroke-dasharray": DASH[codes[k]] || "" }, edgeLayer);
+  // selected frame on top: colour and width by cost, arrows donor → acceptor
+  const labelLayer = el("g", {}, svg);
+  const badges = [];
+  if (fp) {
+    const c = st.run.colors, vmd = { c: c.covalent, h: c.hbond, t: c.through_space };
+    fp.edges.forEach((s, i) => {
+      const ag = agg.edges.get(`${s.na}>${s.nb}>${s.code}`);
+      const g = edgeGeom(L, { a: s.na, b: s.nb }, ag ? ag.bend : 0.35);
+      if (!g) return;
+      const w = costed ? costWidth(s.cost) : 3.2;
+      const colour = costed ? costColour(s.cost) : vmd[s.code];
+      const dash = costed ? dashFor(s.code, w) : (DASH[s.code] || "");
+      const cap = s.code === "h" ? "butt" : "round";
+      const d = splitEdgePath(g);
+      const key = `${s.a}>${s.b}`;
+      if (S.highlightEdge === key) {
+        el("path", { d, fill: "none", stroke: "#ff2d55", "stroke-width": w + 7, "stroke-linecap": "round" }, edgeLayer);
+      }
+      el("path", { d, fill: "none", stroke: ink, "stroke-width": w + 2.2, "stroke-linecap": cap,
+        "stroke-dasharray": dash }, edgeLayer);
+      const mid = edgeMid(g);
+      const top = el("path", { d, fill: "none", stroke: colour, "stroke-width": w, "stroke-linecap": cap,
+        "stroke-dasharray": dash }, edgeLayer);
+      if (mid.len > 40) top.setAttribute("marker-mid", arrowMarker(defs, `arw${i}`, colour, 7 + 0.9 * w));
+      const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": Math.max(10, w + 4), class: "hit-path" }, labelLayer);
+      hit.style.cursor = "pointer";
+      hit.addEventListener("mousemove", (evt) => showTip(evt, stepTip(s, fp)));
+      hit.addEventListener("mouseleave", hideTip);
+      hit.addEventListener("click", () => setHighlight(key));
+      if (!costed) return;
+      const off = w / 2 + 9;
+      if (s.weakest) {
+        badges.push({ ax: mid.m.x + mid.n.x * w / 2, ay: mid.m.y + mid.n.y * w / 2,
+          x: mid.m.x + mid.n.x * (off + 14), y: mid.m.y + mid.n.y * (off + 14), s });
+      } else if (s.code !== "c" || S.level === "residue") {
+        graphText(labelLayer, mid.m.x + mid.n.x * off, mid.m.y + mid.n.y * off, s.cost.toFixed(2),
+          { class: "costlabel", "font-size": 10, "font-weight": 600, fill: "#3a3733" });
+      }
+    });
+    // residue level: a bottleneck inside a residue is marked on its box
+    if (costed && S.level === "residue" && fp.weakK > 0 && !fp.edges.some((s) => s.weakest)) {
+      const s = fp.fs.steps[fp.fs.weakest], b = L.boxes.get(resKeyOf(s.a));
+      if (b) badges.push({ ax: b.x + b.w / 2, ay: b.y, x: b.x + b.w / 2, y: b.y - 16, s, inside: true });
     }
   }
 
   // atoms
   if (S.level === "atom") {
-    const onPath = new Set(framePath && !super_ ? framePath[0] : []);
     for (const [id, p] of L.atomPos) {
+      const on = pathAtoms.has(id);
+      if (pathOnly && !on) continue;
       const frac = (agg.nodes.get(id) || 0) / (agg.total || 1);
       const g = el("g", {}, svg);
       el("circle", {
-        cx: p.x, cy: p.y, r: onPath.has(id) ? 5.5 : 4.5,
-        fill: super_ ? `rgba(29,29,31,${0.12 + 0.88 * frac})` : (onPath.has(id) ? "#1d1d1f" : "#fff"),
+        cx: p.x, cy: p.y, r: on ? 5.5 : 4.5,
+        fill: super_ ? `rgba(29,29,31,${0.12 + 0.88 * frac})` : (on ? ink : "#fff"),
         stroke: "#555", "stroke-width": 1,
       }, g);
-      const t = el("text", { x: p.x, y: p.y + 14, "font-size": 7.5, "text-anchor": "middle", fill: "#555" }, g);
+      const t = el("text", { x: p.x, y: p.y + 15, "font-size": ATOM_FONT, "text-anchor": "middle",
+        fill: on && fp ? "#1d1d1f" : "#555", class: "atomname" }, g);
       t.textContent = st.atoms[id][3];
-      g.addEventListener("mousemove", (evt) => showTip(evt,
-        `<b>${atomLabel(id)}</b><br>on the path in ${(100 * frac).toFixed(1)}% of shown frames`));
+      g.addEventListener("mousemove", (evt) => {
+        let html = `<b>${atomLabel(id)}</b><br>on the path in ${(100 * frac).toFixed(1)}% of shown frames`;
+        if (fp && on) {
+          const k = fp.fs.steps.findIndex((s) => s.b === id);
+          const role = k < 0 ? "donor" : (k === fp.fs.steps.length - 1 ? "acceptor" : `atom ${k + 1} of ${fp.n + 1}`);
+          html += `<br>frame ${S.selected}: ${role} on its best path`;
+          if (k >= 0 && fp.fs.steps[k].run != null) {
+            html += `<br>log₁₀ of the ε product from the donor to here: ${fmtNeg(fp.fs.steps[k].run)}`;
+          }
+        }
+        showTip(evt, html);
+      });
       g.addEventListener("mouseleave", hideTip);
     }
+  }
+  for (const bd of badges) {
+    const s = bd.s;
+    const g = graphBadge(svg, L, bd.ax, bd.ay, bd.x, bd.y,
+      `bottleneck${bd.inside ? " (inside)" : ""}: ${s.cost.toFixed(2)} · ${(100 * s.share).toFixed(0)}%`);
+    g.addEventListener("mousemove", (evt) => showTip(evt, stepTip({ ...s, weakest: true }, fp)));
+    g.addEventListener("mouseleave", hideTip);
   }
 
   // filter text and legend
   const bits = [];
   if (S.window) bits.push(`time ${(S.window[0] / 1000).toFixed(1)}–${(S.window[1] / 1000).toFixed(1)} ns`);
   if (S.routeFilter != null) bits.push(`route: ${S.state.routes.find((r) => r.id === S.routeFilter)?.label}`);
-  $("filterinfo").textContent = (super_ ? `Superimposed over ${rows.length} frame(s)` : `Frame ${S.selected ?? "–"} on top of all ${rows.length} shown frame(s)`) +
-    (bits.length ? " · restricted to " + bits.join(", ") : "");
+  let info;
+  if (super_) info = `Superimposed over ${rows.length} frame(s)`;
+  else if (!fp) info = `Frame ${S.selected ?? "–"}: no path · all ${rows.length} shown frame(s) in grey`;
+  else {
+    info = `Frame ${S.selected}: ${fp.n} steps` +
+      (costed ? `, Σ −log₁₀ ε = ${fp.fs.total.toFixed(2)} = −log₁₀ T_DA` : ", no per-step costs (no coordinates)") +
+      (pathOnly ? " · only this path shown" : ` · on top of all ${rows.length} shown frame(s) in grey`);
+  }
+  $("filterinfo").textContent = info + (bits.length && (super_ || !pathOnly) ? " · restricted to " + bits.join(", ") : "") +
+    (fits ? "" : " · large graph: scroll to see all of it");
+  // bring the selected frame's path into view once per selection, if it is off screen
+  if (!fits && fp && S.graphScrolledFor !== `${S.selected}|${S.level}`) {
+    S.graphScrolledFor = `${S.selected}|${S.level}`;
+    const pts = [...fp.nodes].map((n) => nodePoint(L, n)).filter(Boolean);
+    const x0 = Math.min(...pts.map((q) => q.x)), x1 = Math.max(...pts.map((q) => q.x));
+    const y0 = Math.min(...pts.map((q) => q.y)), y1 = Math.max(...pts.map((q) => q.y));
+    const seen = x0 >= wrap.scrollLeft && x1 <= wrap.scrollLeft + wrap.clientWidth &&
+      y0 >= wrap.scrollTop && y1 <= wrap.scrollTop + wrap.clientHeight;
+    if (!seen) {
+      wrap.scrollLeft = Math.max(0, (x0 + x1) / 2 - wrap.clientWidth / 2);
+      wrap.scrollTop = Math.max(0, (y0 + y1) / 2 - wrap.clientHeight / 2);
+    }
+  }
+  renderGraphLegend(super_, costed, superCosts);
+}
+
+/* Cost of a covalent step as the run computed it (it depends only on the
+ * run's parameters), or null if no frame has per-step costs. */
+function covalentCost() {
+  for (const [f, costs] of Object.entries(S.state.step_costs || {})) {
+    const p = S.state.paths[f];
+    if (!p) continue;
+    const k = p[1].indexOf("c", 1);
+    if (k > 0) return costs[k - 1];
+  }
+  return null;
+}
+
+function renderGraphLegend(super_, costed, superCosts) {
   const legend = $("graph-legend");
   legend.innerHTML = "";
-  for (const [code, name] of [["c", "covalent"], ["h", "H-bond"], ["t", "through-space"]]) {
+  const cov = covalentCost();
+  const add = (html, cls) => {
     const span = document.createElement("span");
-    span.innerHTML = `<svg width="34" height="10"><line x1="2" y1="5" x2="32" y2="5" stroke="#1d1d1f" stroke-width="2.5" stroke-dasharray="${DASH[code]}"/></svg> ${name}`;
+    if (cls) span.className = cls;
+    span.innerHTML = html;
     legend.appendChild(span);
+    return span;
+  };
+  if (costed || superCosts) {
+    // colour bar over the fixed domain -log10 eps 0..2, with eps underneath
+    const w = 200, x0 = 8, x1 = w - 14;
+    const stops = [0, 0.25, 0.5, 0.75, 1].map((t) =>
+      `<stop offset="${t}" stop-color="${costColour(COST_DOMAIN[0] + t * (COST_DOMAIN[1] - COST_DOMAIN[0]))}"/>`).join("");
+    const ticks = [0, 0.5, 1, 1.5, 2].map((v) => {
+      const x = x0 + (x1 - x0) * v / COST_DOMAIN[1];
+      const eps = { 0: "1", 0.5: "0.32", 1: "0.1", 1.5: "0.032", 2: "≤0.01" }[v];
+      return `<line x1="${x}" y1="13" x2="${x}" y2="25" stroke="#6b6b70"/>` +
+        `<text x="${x}" y="10" text-anchor="middle">${v === 2 ? "≥2" : v}</text>` +
+        `<text x="${x}" y="36" text-anchor="middle">${eps}</text>`;
+    }).join("");
+    const covX = cov == null ? null : x0 + (x1 - x0) * Math.min(cov, COST_DOMAIN[1]) / COST_DOMAIN[1];
+    add(`<span class="cbtitle">${super_ ? "mean step cost when used" : "step cost"}<br>−log₁₀ ε<br><span class="cbsub">ε</span></span>` +
+      `<svg class="costbar" width="${w}" height="40"><defs><linearGradient id="graph-costgrad">${stops}</linearGradient></defs>` +
+      `<rect x="${x0}" y="14" width="${x1 - x0}" height="10" fill="url(#graph-costgrad)" stroke="#cfccc5"/>` +
+      (covX == null ? "" : `<path d="M${covX},14 l-3,-4 h6 z" fill="#1d1d1f"><title>covalent step</title></path>`) + `${ticks}</svg>`, "costbar-wrap");
   }
-  const span = document.createElement("span");
-  span.textContent = super_ ? "Darker and thicker = jump used in more frames" : "Coloured = the selected frame's path (VMD colours); grey = every jump seen";
-  legend.appendChild(span);
+  const dashes = [["c", "covalent"], ["h", "H-bond"], ["t", "through-space"]].map(([code, name]) =>
+    `<span><svg width="34" height="10"><line x1="3" y1="5" x2="31" y2="5" stroke="#1d1d1f" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="${DASH[code]}"/></svg> ${name}</span>`).join("");
+  add(dashes, "dashes");
+  if (super_) {
+    add(superCosts
+      ? "Width = how often the jump is used. Colour = its mean −log₁₀ ε over the frames that use it (= geometric-mean ε; weighted by T_DA² when weight is T_DA²); grey = no cost data."
+      : "Darker and thicker = jump used in more frames.", "legend-note");
+  } else if (costed) {
+    add("Colour and width = step cost −log₁₀ ε (thick and dark = weak link); arrows point donor → acceptor. " +
+      `Numbers are step costs${cov == null ? "" : ` (covalent steps ${cov.toFixed(2)}, ▾ on the bar, are not labelled)`}. ` +
+      "<b>Bottleneck</b> = the largest single-step cost; % = its share of −log₁₀ T_DA." +
+      (S.level === "residue" ? " “inside” = Σ cost of the steps within a residue." : "") +
+      (S.pathOnly ? "" : " Grey = every jump in the shown frames."), "legend-note");
+  } else {
+    add("Coloured = the selected frame's path (VMD colours), arrows donor → acceptor" +
+      (S.pathOnly ? "" : "; grey = every jump in the shown frames") +
+      (hasCosts() ? "" : ". No per-step costs in this run (no coordinates)."), "legend-note");
+  }
 }
 
 // ------------------------------------------------------------------ decay ladder
@@ -1039,6 +1369,7 @@ function wire() {
     }));
   }
   $("weight").onchange = (e) => { S.weight = e.target.value; renderGraph(); };
+  $("pathonly").onchange = (e) => { S.pathOnly = e.target.checked; renderGraph(); };
   $("ghost").onchange = () => update3D();
   $("recenter").onclick = async () => {
     const c = await fetchCoords(S.selected);
