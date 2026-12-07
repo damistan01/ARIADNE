@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARIADNE comparison</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="cmp">
+<header id="top">
+  <div class="brand">ARIADNE <span>comparison</span></div>
+  <div id="cmp-title" class="runname"></div>
+  <div id="cmp-sub" class="small"></div>
+</header>
+
+<section id="answers" class="answers" aria-label="Answers"></section>
+<div id="answers-note" class="summary-note"></div>
+
+<nav class="tabs jump" id="jump" aria-label="Sections">
+  <a href="#s-diff">All differences</a>
+  <a href="#s-dist">Distributions</a>
+  <a href="#s-route">Rerouting</a>
+  <a href="#s-r">Distance</a>
+  <a href="#s-neck">Bottlenecks</a>
+  <a href="#s-trust">How much to trust it</a>
+  <a href="#s-methods">Methods</a>
+</nav>
+
+<main class="cmp-main">
+  <section class="card" id="s-diff">
+    <div class="cardhead">
+      <h2>All differences</h2>
+      <div class="hint" id="forest-hint"></div>
+    </div>
+    <div id="forest"></div>
+  </section>
+
+  <section class="card" id="s-dist">
+    <div class="cardhead">
+      <h2>Coupling distributions</h2>
+      <div class="hint">log₁₀ T_DA of every frame. Dashed lines are the means of log₁₀ T_DA (the geometric means).</div>
+    </div>
+    <div class="legend" id="dist-legend"></div>
+    <svg id="hist2"></svg>
+  </section>
+
+  <section class="card" id="s-route">
+    <div class="cardhead">
+      <h2>Rerouting: residues on the best path</h2>
+      <div class="hint" id="occ-hint"></div>
+    </div>
+    <div class="legend" id="occ-legend"></div>
+    <div id="occ"></div>
+    <p class="more" id="occ-foot"></p>
+  </section>
+
+  <section class="card" id="s-r">
+    <div class="cardhead">
+      <h2>Distance control</h2>
+      <div class="hint">Is the change in coupling only the change in donor–acceptor distance? Each dot is a frame; lines are least-squares fits per run.</div>
+    </div>
+    <div class="legend" id="r-legend"></div>
+    <svg id="scatter"></svg>
+    <p class="methods" id="r-text"></p>
+  </section>
+
+  <section class="card" id="s-neck">
+    <div class="cardhead">
+      <h2>Bottlenecks</h2>
+      <div class="hint">The worst step of a frame is the single step with the largest decay on its best path.</div>
+    </div>
+    <div class="two" id="worst-runs"></div>
+    <h3 class="sub">Worst steps that change</h3>
+    <div class="scroll" id="worst-tests"></div>
+    <h3 class="sub">Decay budget</h3>
+    <p class="hint flat">Mean log₁₀ decay per path, split by step type; the parts add up to the mean log₁₀ T_DA.</p>
+    <div id="budget2"></div>
+  </section>
+
+  <section class="card" id="s-trust">
+    <div class="cardhead">
+      <h2>How much to trust it</h2>
+    </div>
+    <p class="methods" id="trust-text"></p>
+    <div class="scroll" id="trust-table"></div>
+    <div class="note" id="trust-warn"></div>
+    <h3 class="sub">Standard error against block length</h3>
+    <div class="legend" id="sem-legend"></div>
+    <svg id="sem2"></svg>
+  </section>
+
+  <section class="card" id="s-methods">
+    <div class="cardhead">
+      <h2>Methods</h2>
+      <div class="controls"><button id="copy-methods">copy</button></div>
+    </div>
+    <p class="methods" id="methods"></p>
+    <h3 class="sub">Runs</h3>
+    <div class="scroll" id="prov"></div>
+    <h3 class="sub">Pathways parameters (identical in both runs)</h3>
+    <div class="scroll" id="params"></div>
+  </section>
+</main>
+<div class="tooltip" id="tooltip"></div>
+<script src="compare.js"></script>
+</body>
+</html>

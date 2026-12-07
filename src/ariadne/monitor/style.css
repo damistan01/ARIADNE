@@ -151,3 +151,51 @@ table.t code { overflow-wrap: anywhere; }
 #nodes { max-height: 520px; }
 table.t.nodes td { white-space: nowrap; }
 table.t.nodes .ci { font-size: 11px; }
+/* ---- comparison report (compare.html) ---- */
+.answers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--line); border-bottom: 1px solid var(--line); }
+.answers > div { background: var(--card); padding: 14px 18px; min-width: 0; }
+.answers h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; color: var(--ink); opacity: .8; }
+.answers .big { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.answers .ci { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.answers p { font-size: 12.5px; color: var(--muted); margin: 6px 0 0; line-height: 1.4; }
+.answers ul { font-size: 13px; margin: 6px 0 0; padding-left: 18px; line-height: 1.45; }
+.holds { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.holds span { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.holds span.y { background: #e5f1e8; border-color: #b6d6bf; color: #1f5d33; }
+.holds span.n { background: #f4f1ea; }
+.jump { position: sticky; top: 0; z-index: 9; background: var(--bg); padding: 0 18px; margin: 0; }
+.jump a { flex: none; padding: 10px 12px; font-size: 13.5px; color: var(--muted); text-decoration: none; }
+.jump a:hover { color: var(--ink); }
+.cmp-main { display: grid; gap: 14px; padding-top: 14px; }
+.cmp-main > .card { scroll-margin-top: 54px; }
+h3.sub { font-size: 13.5px; margin: 18px 0 6px; }
+.hint.flat { flex: none; margin: 0 0 6px; }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+.fg { margin: 6px 0 16px; }
+.fg h3 { font-size: 13px; margin: 0 0 2px; color: var(--muted); font-weight: 600; }
+.fr { display: grid; grid-template-columns: minmax(10em, 15em) minmax(9em, 12em) minmax(0, 1fr) 12em; gap: 10px; align-items: center; padding: 3px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.fr .v { font-variant-numeric: tabular-nums; }
+.fr .v small { color: var(--muted); display: block; font-size: 11.5px; }
+.fr svg, .fr .axisrow { width: 100%; height: 34px; display: block; }
+.fr.ax { border-bottom: 0; padding-top: 0; }
+.fr.ax svg { height: 22px; }
+.dr { display: grid; grid-template-columns: minmax(8em, 12em) minmax(0, 1fr) minmax(11em, 13em) 5.5em; gap: 10px; align-items: center; padding: 2px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.dr svg { width: 100%; height: 22px; display: block; }
+.dr .v { font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.dr.weak { color: var(--muted); }
+.dr.weak b { font-weight: 400; }
+.dr.head { color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: -1px; margin-right: 4px; }
+#hist2 { width: 100%; height: 260px; display: block; }
+#scatter { width: 100%; height: 340px; display: block; }
+#sem2 { width: 100%; height: 250px; display: block; }
+.bud { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 10px; align-items: center; margin: 4px 0; font-size: 13px; }
+.bud .stack { margin: 0; height: 22px; }
+.bud .stack span { color: #fff; font-size: 11px; line-height: 22px; padding-left: 4px; overflow: hidden; white-space: nowrap; }
+.wl { font-size: 13px; }
+.wl h3 { font-size: 13.5px; margin: 0 0 4px; }
+.wl .oc { grid-template-columns: minmax(0, 1fr) 10em 3.5em; }
+.wl .oc .t { background: linear-gradient(90deg, #eeece6 1px, transparent 1px) 0 0/25% 100%; }
+@media (max-width: 1000px) { .answers { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fr { grid-template-columns: minmax(0, 1fr) minmax(8em, 11em); } .fr svg { grid-column: 1 / -1; } .fr .holds { grid-column: 1 / -1; } .fr.ax svg { grid-column: 1 / -1; } .fr.ax > div { display: none; } }
+@media (max-width: 700px) { .two { grid-template-columns: 1fr; } .dr { grid-template-columns: minmax(0, 1fr) auto; } .dr svg { grid-column: 1 / -1; order: 3; } .dr.head { display: none; } }
+@media (max-width: 600px) { .answers { grid-template-columns: 1fr; } .answers > div { padding: 10px 12px; } .answers .big { font-size: 22px; } .jump { position: static; padding: 0 10px; flex-wrap: wrap; } .jump a { padding: 8px 8px; } #scatter { height: 300px; } }
