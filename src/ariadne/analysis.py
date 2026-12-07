@@ -11,14 +11,12 @@ import json
 import math
 from pathlib import Path
 
-from . import viewconfig, writer
-from .geometry import atom_key, distance, read_scene, residue_key
+from . import runstats, viewconfig, writer
+from .geometry import atom_key, residue_key
+from .labels import residue_label
 from .parse import STATUS_OK
 
-__all__ = [
-    "VMD_RGB", "vmd_hex", "load_state", "route_signature", "run_version",
-    "coupling_params", "step_cost", "path_step_costs",
-]
+__all__ = ["VMD_RGB", "vmd_hex", "load_state", "route_signature", "run_version"]
 
 # VMD's default colour table (`colorinfo rgb`), so the dashboard draws paths
 # in the same colours `ariadne view` uses.
@@ -39,57 +37,6 @@ VMD_RGB = {
 
 _BOND_CODE = {"covalent": "c", "hbond": "h", "through_space": "t", "": "-"}
 _STATUS_CODE = {"ok": 0, "no_path": 1, "error": 2}
-
-
-# ---- per-step coupling decomposition --------------------------------------
-#
-# pathcore (calcoupling.cpp) gives every edge a decay factor
-#     eps = eps0 * exp(-beta * (r - r0))
-# and minimises sum(-log10 eps) = -log10 T_DA along the path.  Covalent edges
-# use (epsc, 0, 0), i.e. a constant factor; hydrogen bonds use
-# (epsh, exph, r0h) and through-space contacts (epsts, expts, r0ts), with r the
-# heavy-atom distance.  The parameters are the ones ARIADNE passed to pathcore,
-# read back from run.json, so the decomposition matches the run exactly.
-
-# A path whose step costs do not add up to -log10 T_DA within this tolerance
-# is not decomposed (coordinates are float32 and T_DA is written with six
-# significant digits; on the 1KBI runs the largest residual is 1e-5).
-COST_TOLERANCE = 1e-3
-
-_LN10 = math.log(10.0)
-
-
-def coupling_params(params: dict) -> dict | None:
-    """Per-bond-type (eps0, beta, r0) from run.json params, or None if absent."""
-    try:
-        return {
-            "c": (float(params["epsc"]), 0.0, 0.0),
-            "h": (float(params["epsh"]), float(params["exph"]), float(params["r0h"])),
-            "t": (float(params["epsts"]), float(params["expts"]), float(params["r0ts"])),
-        }
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def step_cost(code: str, r: float, cp: dict) -> float:
-    """-log10 of one edge's decay factor."""
-    eps0, beta, r0 = cp[code]
-    return -math.log10(eps0) + beta * (r - r0) / _LN10
-
-
-def path_step_costs(keys, codes: str, coords, index: dict, cp: dict):
-    """Distances and costs of steps i-1 -> i (i >= 1), or None if an atom is
-    missing from the coordinate store or a bond type is unknown."""
-    dists, costs = [], []
-    for i in range(1, len(keys)):
-        a, b = index.get(keys[i - 1]), index.get(keys[i])
-        code = codes[i]
-        if a is None or b is None or code not in cp:
-            return None
-        r = distance(coords, a, b)
-        dists.append(r)
-        costs.append(step_cost(code, r, cp))
-    return dists, costs
 
 
 def vmd_hex(name: str) -> str:
@@ -129,7 +76,9 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-def load_state(outdir: Path) -> dict:
+def load_state(outdir: Path, aliases: dict[str, str], block_ns: float) -> dict:
+    """The dashboard's state. aliases rename residues for display (labels.py);
+    block_ns is the bootstrap block length of the summary statistics."""
     outdir = Path(outdir)
     run = _read_json(outdir / "run.json")
     progress = _read_json(outdir / "progress.json")
@@ -205,7 +154,7 @@ def load_state(outdir: Path) -> dict:
             "id": rid,
             "residues": list(signature),
             "label": " → ".join(
-                f"{residue_info[r][0]}{residue_info[r][1]}" for r in signature
+                residue_label(residue_info[r][0], residue_info[r][1], aliases) for r in signature
             ),
             "count": len(frames),
             "mean_log10_t_da": sum(logs) / len(logs) if logs else None,
@@ -229,6 +178,7 @@ def load_state(outdir: Path) -> dict:
         resname, resid, segid = residue_info[rkey]
         residues.append({
             "key": rkey, "resname": resname, "resid": resid, "segid": segid,
+            "label": residue_label(resname, resid, aliases),
             "x": sum(xs) / len(xs), "lane": lanes.get(rkey, 0),
         })
     residues.sort(key=lambda r: (r["x"], r["key"]))
@@ -258,44 +208,19 @@ def load_state(outdir: Path) -> dict:
 
     params = run.get("params", {})
     coords_dir = outdir / "coords"
-
-    # ---- per-step costs -----------------------------------------------------
-    cp = coupling_params(params)
-    step_dists: dict[str, list[float]] = {}
-    step_costs: dict[str, list[float]] = {}
-    check = {"n_paths": len(paths), "n_decomposed": 0, "n_rejected": 0,
-             "n_no_coords": 0, "max_abs_residual": None,
-             "tolerance": COST_TOLERANCE}
-    scene = read_scene(coords_dir) if cp is not None else None
-    if scene is not None:
-        available = set(scene.frames())
-        worst = 0.0
-        for fkey, (ids, codes) in paths.items():
-            frame = int(fkey)
-            t_da = by_frame[frame].t_da
-            if frame not in available or not t_da or t_da <= 0:
-                check["n_no_coords"] += 1
-                continue
-            try:
-                coords = scene.read(frame)
-            except (OSError, ValueError):
-                check["n_no_coords"] += 1
-                continue
-            got = path_step_costs([atoms[i][0] for i in ids], codes, coords,
-                                  scene.index, cp)
-            if got is None:
-                check["n_no_coords"] += 1
-                continue
-            dists, costs = got
-            residual = abs(sum(costs) + math.log10(t_da))
-            worst = max(worst, residual)
-            if residual > COST_TOLERANCE:
-                check["n_rejected"] += 1
-                continue
-            step_dists[fkey] = [round(d, 3) for d in dists]
-            step_costs[fkey] = [round(c, 6) for c in costs]  # 4 dp would bias Σ by ~5e-5 per covalent step
-            check["n_decomposed"] += 1
-        check["max_abs_residual"] = round(worst, 6)
+    status = progress.get("status") or run.get("status") or "finished"
+    ok = [r for r in sorted(by_frame.values(), key=lambda r: r.frame)
+          if r.status == STATUS_OK and r.t_da]
+    stats = runstats.summarise(
+        [r.frame for r in ok], [r.t_da for r in ok], dt, block_ns,
+        n_selected=progress.get("n_selected") or len(records),
+        complete=status == "finished",
+    )
+    details = {k: run.get(k) for k in ("tool", "plugin", "vmd", "pathcore", "prmtop",
+                                       "trajectory", "started_at", "written_at",
+                                       "frame_order", "workers", "frames_requested",
+                                       "include_water", "effective_bridge")
+               if run.get(k) is not None}
     return {
         "version": run_version(outdir),
         "run": {
@@ -303,7 +228,7 @@ def load_state(outdir: Path) -> dict:
             "donor": params.get("donor"),
             "acceptor": params.get("acceptor"),
             "npaths": params.get("npaths"),
-            "status": progress.get("status") or run.get("status") or "finished",
+            "status": status,
             "frame_order": progress.get("frame_order") or run.get("frame_order"),
             "n_frames": n_frames,
             "t0_ps": t0,
@@ -315,11 +240,12 @@ def load_state(outdir: Path) -> dict:
             },
             "view_radius": view.view_radius,
             "context_radius": view.view_context_radius,
-            "coupling_params": (
-                {k: list(v) for k, v in cp.items()} if cp is not None else None
-            ),
-            "cost_check": check,
+            "params": params,
+            "details": details,
+            "input_file": input_text,
+            "aliases": aliases,
         },
+        "stats": stats,
         "progress": {k: v for k, v in progress.items()
                      if k not in ("frame_finished_at",)},
         "atoms": atoms,
@@ -327,11 +253,6 @@ def load_state(outdir: Path) -> dict:
         "residues": residues,
         "frames": frames_table,
         "paths": paths,
-        # step_costs[f][i] / step_dists[f][i]: -log10 eps and distance (Å) of
-        # the edge paths[f][0][i] -> paths[f][0][i+1]; frames whose costs do
-        # not reproduce T_DA are left out.
-        "step_costs": step_costs,
-        "step_dists": step_dists,
         "routes": routes,
         "has_coords": (coords_dir / "scene.pdb").exists(),
     }

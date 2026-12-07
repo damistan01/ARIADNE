@@ -1,30 +1,48 @@
-/* ARIADNE monitor: live view of a pathway run.
+/* ARIADNE monitor and report: one page for a pathway run.
  *
  * Data comes from the monitor server (/api/...) or, in an exported report,
  * from window.ARIADNE_EMBED. Everything is drawn with plain SVG/canvas; the
  * 3D panel uses NGL.
+ *
+ * The page computes no couplings. T_DA values, paths and statistics come from
+ * the run (state.stats is computed in runstats.py); per-step decay factors come
+ * from stepcost.py, which checks that they add up to the plugin's T_DA.
  */
 "use strict";
 
 const EMBED = window.ARIADNE_EMBED || null;
 const SVGNS = "http://www.w3.org/2000/svg";
+// The most frequent routes get a colour each; the rest share OTHER.
 const ROUTE_COLOURS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e",
-  "#17becf", "#8c564b", "#e377c2", "#bcbd22", "#7f7f7f", "#393b79", "#637939"];
+  "#17becf", "#8c564b", "#e377c2"];
+const OTHER = "#bdb7ab";
+const N_TOP_ROUTES = 10;
+// Step types: the graph and 3D use the run's VMD colours; charts use these,
+// which stay readable on white (VMD's yellow does not).
+const TYPE_COLOUR = { c: "#6b7785", h: "#1f77b4", t: "#c2410c" };
+const TYPE_NAME = { c: "covalent", h: "H-bond", t: "through-space" };
 const BOND_NAME = { c: "covalent", h: "hbond", t: "through_space", "-": "" };
 const DASH = { c: "", h: "6 3", t: "1.5 3.5" };
+const CHOKE_SHOW = 0.30;     // residues on at least this share of paths are listed
+const CHOKE_BAND = 0.90;     // ... and from this share they count as chokepoints
+const GRAPH_MIN_SHARE = 0.02; // the graph leaves out residues on fewer paths than this
 
 const S = {
   state: null, etag: null,
+  tab: "overview",
   selected: null,          // selected frame
-  mode: "frame", level: "atom", weight: "frames",
+  mode: "frame", level: null, levelChosen: false, weight: "frames",
   window: null,            // [t0_ps, t1_ps] or null
   routeFilter: null,       // route id or null
+  routeSearch: "", routesShown: 50,
   highlightEdge: null,     // "a>b" atom ids
-  pathOnly: true,          // graph, selected-frame mode: hide what the frame's path does not visit
   playing: false, playTimer: null,
   stripColour: "route",
-  scene: null, sceneKeyIndex: null, coordsCache: new Map(),
+  rank: new Map(),         // route id -> 0-based rank by frequency
+  resByKey: new Map(),
+  scene: null, coordsCache: new Map(),
   geometry: null, geometryVersion: null, comparison: 0, driver: null,
+  stepsOpen: false,
   vmd: null,
 };
 
@@ -37,7 +55,20 @@ function el(tag, attrs = {}, parent = null) {
   if (parent) parent.appendChild(node);
   return node;
 }
-function routeColour(id) { return id < 0 ? "#999" : ROUTE_COLOURS[id % ROUTE_COLOURS.length]; }
+function txt(parent, x, y, text, attrs = {}) {
+  const t = el("text", { x, y, ...attrs }, parent);
+  t.textContent = text;
+  return t;
+}
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+function routeColour(id) {
+  if (id == null || id < 0) return "#999";
+  const r = S.rank.get(id);
+  return r != null && r < ROUTE_COLOURS.length ? ROUTE_COLOURS[r] : OTHER;
+}
+function routeName(id) { const r = S.rank.get(id); return r == null ? "–" : `#${r + 1}`; }
 function viridis(t) {
   t = Math.max(0, Math.min(1, t));
   const stops = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
@@ -51,7 +82,35 @@ function fmtTime(s) {
   if (s < 5400) return `${Math.round(s / 60)} min`;
   return `${(s / 3600).toFixed(1)} h`;
 }
-function fmtSci(v) { return v == null ? "–" : v.toExponential(2); }
+const MINUS = "−";
+function num(v, d = 2) { return v == null || !isFinite(v) ? "–" : v.toFixed(d).replace("-", MINUS); }
+/** 9.09×10⁻¹⁷ as HTML. */
+function sci(v, d = 2) {
+  if (v == null || !isFinite(v)) return "–";
+  if (v === 0) return "0";
+  const e = Math.floor(Math.log10(Math.abs(v)));
+  const m = v / 10 ** e;
+  return `${m.toFixed(d)}×10<sup>${String(e).replace("-", MINUS)}</sup>`;
+}
+function sciPlain(v) { return v == null ? "–" : v.toExponential(2).replace("e-", "e−"); }
+function ci(pair, d = 2) { return pair ? `${num(pair[0], d)} to ${num(pair[1], d)}` : null; }
+function pct(x, d = 0) { return x == null ? "–" : `${(100 * x).toFixed(d)}%`; }
+function mean(a) { return a.length ? a.reduce((s, v) => s + v, 0) / a.length : null; }
+function quantile(sorted, q) {
+  if (!sorted.length) return null;
+  const p = q * (sorted.length - 1), lo = Math.floor(p), hi = Math.min(lo + 1, sorted.length - 1);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (p - lo);
+}
+function niceStep(range, target) {
+  const raw = range / Math.max(1, target), p = 10 ** Math.floor(Math.log10(raw));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw) return m * p;
+  return 10 * p;
+}
+/** Decimals that show every tick of this step distinctly (0.25 -> 2). */
+function stepDecimals(step) {
+  for (let d = 0; d < 6; d++) if (Math.abs(Math.round(step * 10 ** d) - step * 10 ** d) < 1e-6) return d;
+  return 6;
+}
 function frameTime(f) {
   const r = S.state.run;
   return r.t0_ps == null || r.dt_ps == null ? null : r.t0_ps + f * r.dt_ps;
@@ -59,18 +118,39 @@ function frameTime(f) {
 const tip = $("tooltip");
 function showTip(evt, html) {
   tip.innerHTML = html; tip.style.display = "block";
-  const x = Math.min(window.innerWidth - tip.offsetWidth - 8, evt.clientX + 14);
-  tip.style.left = x + "px"; tip.style.top = (evt.clientY + 14) + "px";
+  const x = Math.max(4, Math.min(window.innerWidth - tip.offsetWidth - 8, evt.clientX + 14));
+  let y = evt.clientY + 14;
+  if (y + tip.offsetHeight > window.innerHeight - 4) y = evt.clientY - tip.offsetHeight - 10;
+  tip.style.left = x + "px"; tip.style.top = Math.max(4, y) + "px";
 }
 function hideTip() { tip.style.display = "none"; }
+function resKeyOf(aid) { const a = S.state.atoms[aid]; return `${a[4]}:${a[2]}`; }
+function resLabel(rkey) {
+  const r = S.resByKey.get(rkey);
+  return r ? r.label : rkey;
+}
 function atomLabel(aid) {
   const a = S.state.atoms[aid];
-  return `${a[1]}${a[2]}:${a[3]}`;
+  return `${resLabel(resKeyOf(aid))} ${a[3]}`;
 }
-function resLabel(rkey) {
-  const r = S.state.residues.find((x) => x.key === rkey);
-  return r ? `${r.resname}${r.resid}` : rkey;
+function svgSize(svg, defH) {
+  const W = svg.clientWidth || svg.parentNode.clientWidth || 600;
+  const H = svg.clientHeight || defH;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  return [W, H];
 }
+function emptyPlot(svg, text) {
+  svg.innerHTML = "";
+  const [, H] = svgSize(svg, 200);
+  txt(svg, 12, Math.min(40, H / 2), text, { fill: "#6b6b70", "font-size": 13 });
+}
+/** Axis title on the left, rotated. */
+function yTitle(ax, H, m, text) {
+  const cy = (H - m.b + m.t) / 2;
+  txt(ax, 12, cy, text, { transform: `rotate(-90 12 ${cy})`, "text-anchor": "middle" });
+}
+const isReport = () => !!EMBED;
+const isLive = () => !EMBED && S.state && (S.state.run.status === "running");
 
 // ------------------------------------------------------------------ data
 
@@ -96,7 +176,6 @@ function nearestEmbedded(frame) {
   for (const f of _embedFrames) if (best == null || Math.abs(f - frame) < Math.abs(best - frame)) best = f;
   return best;
 }
-
 async function fetchCoords(frame) {
   if (S.coordsCache.has(frame)) return S.coordsCache.get(frame);
   let arr = null;
@@ -125,136 +204,117 @@ async function fetchGeometry() {
 // ------------------------------------------------------------------ derived
 
 function framesById() {
+  if (S._fbi && S._fbiState === S.state) return S._fbi;
   const m = new Map();
   for (const row of S.state.frames) m.set(row[0], row);
+  S._fbi = m; S._fbiState = S.state;
   return m;
 }
 function okFrames() {
-  return S.state.frames.filter((r) => r[3] === 0 && S.state.paths[String(r[0])]);
+  return S.state.frames.filter((r) => r[3] === 0 && r[2] && S.state.paths[String(r[0])]);
 }
 function computedSorted() { return S.state.frames.map((r) => r[0]); }
+function inWindow(r) { return !S.window || (r[1] != null && r[1] >= S.window[0] && r[1] <= S.window[1]); }
+/** Frames the views show: with a path, inside the time window and route filter. */
 function filteredFrames() {
-  let rows = okFrames();
-  if (S.window) rows = rows.filter((r) => r[1] != null && r[1] >= S.window[0] && r[1] <= S.window[1]);
-  if (S.routeFilter != null) rows = rows.filter((r) => r[4] === S.routeFilter);
-  return rows;
+  return okFrames().filter((r) => inWindow(r) && (S.routeFilter == null || r[4] === S.routeFilter));
+}
+function stepsOf(frame) {
+  const g = S.geometry;
+  return g && g.steps && g.steps.frames ? g.steps.frames[String(frame)] || null : null;
+}
+function updateDerived() {
+  const st = S.state;
+  S.resByKey = new Map(st.residues.map((r) => [r.key, r]));
+  const sorted = [...st.routes].sort((a, b) => b.count - a.count || a.id - b.id);
+  S.rank = new Map(sorted.map((r, i) => [r.id, i]));
+  S.routesRanked = sorted;
+  S.routeById = new Map(st.routes.map((r) => [r.id, r]));
+}
+/** Routes with their frame counts and mean log10 T_DA inside the time window. */
+function routeRows() {
+  const rows = okFrames().filter(inWindow);
+  const counts = new Map(), logs = new Map();
+  for (const r of rows) {
+    counts.set(r[4], (counts.get(r[4]) || 0) + 1);
+    if (!logs.has(r[4])) logs.set(r[4], []);
+    logs.get(r[4]).push(Math.log10(r[2]));
+  }
+  const out = S.routesRanked.map((r) => ({ r, n: counts.get(r.id) || 0, mean: mean(logs.get(r.id) || []) }))
+    .filter((x) => x.n > 0 || !S.window);
+  out.sort((a, b) => b.n - a.n || S.rank.get(a.r.id) - S.rank.get(b.r.id));
+  return { list: out, total: rows.length };
 }
 
 /* Aggregate jumps over a set of frames. Returns {edges: Map(key -> {...}),
- * nodes: Map(id -> weight), total, nFrames}. Keys are "a>b>code" for atoms,
- * residue keys "ra>rb>code" for the residue level (code of the crossing step).
- * Per edge, cost statistics over the frames that used it and have per-step
- * costs: cs / cw is the (weighted) mean -log10 eps, i.e. the log of the
- * geometric-mean eps; cmin / cmax the range; nc the number of such frames. At
- * the residue level an edge's cost is that of its crossing step (averaged if a
- * frame crosses the same way twice). */
+ * nodes: Map(id -> weight), total}. */
 function aggregate(rows, level, weight) {
   const edges = new Map(), nodes = new Map();
-  let total = 0, nFrames = 0;
+  let total = 0;
   for (const row of rows) {
     const p = S.state.paths[String(row[0])];
     if (!p) continue;
     const w = weight === "t2" ? (row[2] || 0) ** 2 : 1;
-    total += w; nFrames += 1;
+    total += w;
     const [ids, codes] = p;
-    const costs = (S.state.step_costs || {})[String(row[0])] || null;
-    const seenNodes = new Set(), seenEdges = new Set(), frameCost = new Map();
+    const seenNodes = new Set(), seenEdges = new Set();
     for (let k = 0; k < ids.length; k++) {
       const node = level === "atom" ? ids[k] : resKeyOf(ids[k]);
       if (!seenNodes.has(node)) { seenNodes.add(node); nodes.set(node, (nodes.get(node) || 0) + w); }
       if (k === 0) continue;
-      let a = level === "atom" ? ids[k - 1] : resKeyOf(ids[k - 1]);
-      let b = node;
+      const a = level === "atom" ? ids[k - 1] : resKeyOf(ids[k - 1]);
+      const b = node;
       if (level === "residue" && a === b) continue;
       const key = `${a}>${b}>${codes[k]}`;
-      if (costs) {
-        const fc = frameCost.get(key) || [0, 0];
-        fc[0] += costs[k - 1]; fc[1] += 1;
-        frameCost.set(key, fc);
-      }
       if (seenEdges.has(key)) continue;
       seenEdges.add(key);
       let e = edges.get(key);
-      if (!e) {
-        e = { a, b, code: codes[k], w: 0, n: 0, logs: [], cw: 0, cs: 0, nc: 0, cmin: Infinity, cmax: -Infinity };
-        edges.set(key, e);
-      }
+      if (!e) { e = { a, b, code: codes[k], w: 0, n: 0, logs: [] }; edges.set(key, e); }
       e.w += w; e.n += 1;
       if (row[2]) e.logs.push(Math.log10(row[2]));
     }
-    for (const [key, [sum, n]] of frameCost) {
-      const e = edges.get(key), c = sum / n;
-      e.cw += w; e.cs += w * c; e.nc += 1;
-      e.cmin = Math.min(e.cmin, c); e.cmax = Math.max(e.cmax, c);
-    }
   }
-  return { edges, nodes, total, nFrames };
-}
-function resKeyOf(aid) { const a = S.state.atoms[aid]; return `${a[4]}:${a[2]}`; }
-
-// ------------------------------------------------------------------ step costs
-//
-// state.step_costs[f][i] is -log10 eps of the edge ids[i] -> ids[i+1] of frame
-// f's best path (pathcore's own edge weight, so the costs add up to
-// -log10 T_DA); state.step_dists[f][i] is its length in Å. Frames without
-// coordinates, or whose costs did not reproduce T_DA, have no entry.
-
-// Fixed colour domain for -log10 eps, so colours mean the same in every run
-// (covalent 0.22; an H-bond at r0h 0.44; through-space 1.2 at 3.5 Å, 1.7 at 4.5 Å).
-const COST_DOMAIN = [0, 2];
-const COST_STOPS = [[255, 245, 200], [254, 196, 79], [236, 112, 20], [204, 46, 16], [103, 0, 13]];
-function costColour(cost) {
-  if (cost == null || !isFinite(cost)) return "#9b978f";
-  const t = Math.max(0, Math.min(1, (cost - COST_DOMAIN[0]) / (COST_DOMAIN[1] - COST_DOMAIN[0])));
-  const x = t * (COST_STOPS.length - 1), i = Math.min(COST_STOPS.length - 2, Math.floor(x)), f = x - i;
-  const c = COST_STOPS[i].map((v, k) => Math.round(v + f * (COST_STOPS[i + 1][k] - v)));
-  return `rgb(${c[0]},${c[1]},${c[2]})`;
-}
-function hasCosts() { return !!(S.state && S.state.step_costs && Object.keys(S.state.step_costs).length); }
-
-/* Steps of frame f's best path: [{k, a, b, code, cost, dist, eps, share}]
- * with k the index of the edge's second atom (1..n-1), share = cost / total,
- * plus total (= -log10 T_DA) and weakest (index into steps of the largest
- * cost). Costs are null when the frame has no decomposition. */
-function frameSteps(frame) {
-  const p = S.state.paths[String(frame)];
-  if (!p) return null;
-  const [ids, codes] = p;
-  const costs = (S.state.step_costs || {})[String(frame)] || null;
-  const dists = (S.state.step_dists || {})[String(frame)] || null;
-  const steps = [];
-  let total = 0, weakest = -1;
-  for (let k = 1; k < ids.length; k++) {
-    const cost = costs ? costs[k - 1] : null;
-    steps.push({ k, a: ids[k - 1], b: ids[k], code: codes[k], cost,
-      dist: dists ? dists[k - 1] : null, eps: cost == null ? null : 10 ** -cost, share: null });
-    if (cost != null) {
-      total += cost;
-      if (weakest < 0 || cost > steps[weakest].cost) weakest = steps.length - 1;
-    }
-  }
-  if (costs) for (const s of steps) s.share = total > 0 ? s.cost / total : null;
-  return { steps, total: costs ? total : null, weakest: costs ? weakest : -1, hasCosts: !!costs };
+  return { edges, nodes, total };
 }
 
-// ------------------------------------------------------------------ header
+// ------------------------------------------------------------------ header and summary
 
 function renderHeader() {
   const st = S.state, p = st.progress, run = st.run;
+  const report = isReport() || run.status === "finished";
+  $("top").classList.toggle("report", report);
+  $("brand-kind").textContent = isReport() ? "report" : "monitor";
+  document.title = `ARIADNE ${isReport() ? "report" : "monitor"} · ${run.name}`;
   $("runname").textContent = `${run.name}  ·  ${run.donor || ""} → ${run.acceptor || ""}`;
   const status = run.status || p.status || "finished";
   $("status").textContent = status;
   $("status").className = "pill " + status;
+  $("status").style.display = isReport() && status === "finished" ? "none" : "";
+
   const total = p.n_selected || st.frames.length || 1;
   const counts = { ok: 0, no_path: 0, error: 0 };
   for (const r of st.frames) counts[["ok", "no_path", "error"][r[3]]] += 1;
+  // time span and sampling, for both the live monitor and a report
+  const bits = [];
+  bits.push(`${counts.ok} of ${total} frames with a path`);
+  if (counts.no_path) bits.push(`${counts.no_path} without`);
+  if (counts.error) bits.push(`${counts.error} failed`);
+  const order = p.order || [];
+  if (run.t0_ps != null && run.dt_ps != null && order.length) {
+    const f0 = Math.min(...order), f1 = Math.max(...order);
+    bits.push(`${(frameTime(f0) / 1000).toFixed(1)}–${(frameTime(f1) / 1000).toFixed(1)} ns`);
+    if (order.length > 1) {
+      const stride = (f1 - f0) / (order.length - 1);
+      bits.push(`one frame per ${(stride * run.dt_ps).toFixed(stride * run.dt_ps < 10 ? 1 : 0)} ps`);
+    }
+  }
+  $("runspan").textContent = bits.join(" · ");
+
   $("bar-ok").style.width = (100 * counts.ok / total) + "%";
   $("bar-nopath").style.width = (100 * counts.no_path / total) + "%";
   $("bar-err").style.width = (100 * counts.error / total) + "%";
   const done = counts.ok + counts.no_path + counts.error;
-  let text = `${done} / ${total} frames (${(100 * done / total).toFixed(1)}%)`;
-  if (counts.no_path) text += ` · ${counts.no_path} no path`;
-  if (counts.error) text += ` · ${counts.error} error`;
+  let text = `${done} / ${total} done (${(100 * done / total).toFixed(1)}%)`;
   if (p.frame_seconds) {
     const secs = Object.values(p.frame_seconds);
     if (secs.length) text += ` · ${(secs.reduce((a, b) => a + b, 0) / secs.length).toFixed(1)} s per frame per worker`;
@@ -265,6 +325,67 @@ function renderHeader() {
   const running = (p.workers || []).filter((w) => w.current_frame != null);
   $("workers").textContent = status === "running" && running.length
     ? `computing now: ${running.map((w) => "frame " + w.current_frame).join(", ")}` : "";
+}
+
+function tile(label, value, detail, title = "") {
+  return `<div title="${esc(title)}"><small>${label}</small><b>${value}</b><small>${detail || ""}</small></div>`;
+}
+
+function renderSummary() {
+  const st = S.state, s = st.stats || {};
+  const box = $("summary");
+  if (!s.n) { box.innerHTML = ""; $("summary-note").textContent = ""; return; }
+  const c = s.ci95 || {};
+  const withCi = (log, key) => `log₁₀ ${num(log)}` + (c[key] ? ` · 95% CI ${ci(c[key])}` : "");
+  const tiles = [];
+  tiles.push(tile("Typical coupling (geometric mean)", sci(s.geometric_mean_T), withCi(s.mean_log10_T, "mean_log10_T"),
+    "10 to the mean of log10 T_DA: the coupling of a typical frame"));
+  tiles.push(tile("Mean coupling ⟨T_DA⟩", sci(s.mean_T), withCi(s.log10_mean_T, "log10_mean_T")));
+  tiles.push(tile("Rate-relevant ⟨T_DA²⟩", sci(s.mean_T2), withCi(s.log10_mean_T2, "log10_mean_T2"),
+    "A nonadiabatic transfer rate is proportional to the mean of T_DA squared"));
+  tiles.push(tile("Coherence ⟨T⟩²/⟨T²⟩", num(s.coherence), (c.coherence ? `95% CI ${ci(c.coherence)} · ` : "") + "1 = all frames alike"));
+  tiles.push(tile("Spread between frames", `${num(s.sd_log10_T)} dex`,
+    `SD of log₁₀ T_DA · top ${pct(s.top_share)} of frames carry ${pct(s.share_T2_top)} of ⟨T²⟩`));
+  if (s.n_eff_block != null) {
+    const lo = Math.min(s.n_eff_block, s.n_eff_sokal), hi = Math.max(s.n_eff_block, s.n_eff_sokal);
+    tiles.push(tile("Independent samples", `≈ ${Math.round(lo)}–${Math.round(hi)}`,
+      `of ${s.n} frames · τ_int ${num(s.tau_int_ns, 2)} ns`, "Block averaging (lower) and Sokal's autocorrelation time (higher)"));
+  } else {
+    tiles.push(tile("Frames with a path", `${s.n}`, `of ${s.n_selected} selected`));
+  }
+  const rda = daDistances();
+  if (rda) tiles.push(tile("Donor–acceptor distance", `${num(rda.median, 1)} Å`, `median · 90% of frames ${num(rda.p05, 1)}–${num(rda.p95, 1)} Å`));
+  else tiles.push(tile("Donor–acceptor distance", "–", st.has_coords ? "measuring…" : "needs stored coordinates"));
+  const rr = S.routesRanked, nOk = okFrames().length || 1;
+  const top10 = rr.slice(0, N_TOP_ROUTES).reduce((a, r) => a + r.count, 0);
+  tiles.push(tile("Distinct routes", `${rr.length}`, rr.length
+    ? `most frequent: ${pct(rr[0].count / nOk, 1)} of frames · top ${Math.min(N_TOP_ROUTES, rr.length)}: ${pct(top10 / nOk)}` : ""));
+  box.innerHTML = tiles.join("");
+  $("summary-note").textContent = s.series_note || blockWarning(s) || "";
+}
+
+/** When the standard error keeps growing at blocks longer than the bootstrap
+ * blocks, those blocks do not cover the slowest correlations and the
+ * intervals come out too narrow. Returns a warning, or null. */
+const SEM_RISE = 1.2;
+function blockWarning(s) {
+  if (!s.block_sem || !s.ci95) return null;
+  const at = s.block_sem.filter(([ns]) => ns <= s.block_ns + 1e-9);
+  const last = s.block_sem[s.block_sem.length - 1];
+  if (!at.length || last[0] <= s.block_ns) return null;
+  const ref = at[at.length - 1];
+  if (last[1] < SEM_RISE * ref[1]) return null;
+  return `The standard error of mean log₁₀ T_DA is still rising beyond the ${s.block_ns} ns bootstrap blocks ` +
+    `(${ref[1].toFixed(4)} at ${ref[0]} ns, ${last[1].toFixed(4)} at ${last[0]} ns), so the run has correlations slower than the blocks ` +
+    `and the 95% intervals are likely too narrow, by about ×${(last[1] / ref[1]).toFixed(1)}. Longer blocks (--block-ns, up to a tenth of the run) give more honest intervals; longer sampling narrows them.`;
+}
+
+function daDistances() {
+  const g = S.geometry;
+  if (!g || !g.steps || !g.steps.frames) return null;
+  const v = Object.values(g.steps.frames).map((x) => x.r_da).sort((a, b) => a - b);
+  if (!v.length) return null;
+  return { median: quantile(v, 0.5), p05: quantile(v, 0.05), p95: quantile(v, 0.95) };
 }
 
 // ------------------------------------------------------------------ strip
@@ -283,15 +404,16 @@ function renderStrip() {
   const selectedSet = new Set(st.progress.order || []);
   const logs = st.frames.filter((r) => r[2]).map((r) => Math.log10(r[2]));
   const lo = Math.min(...logs), hi = Math.max(...logs);
+  const pending = getComputedStyle(document.documentElement).getPropertyValue("--pending");
   for (let f = 0; f < n; f++) {
     const row = byId.get(f);
     let colour;
-    if (!row) colour = selectedSet.size && !selectedSet.has(f) ? "#f3f2ef" : getComputedStyle(document.documentElement).getPropertyValue("--pending");
+    if (!row) colour = selectedSet.size && !selectedSet.has(f) ? "#f3f2ef" : pending;
     else if (row[3] === 1) colour = "#7d7d7d";
     else if (row[3] === 2) colour = "#c0392b";
     else if (S.stripColour === "coupling") colour = viridis((Math.log10(row[2]) - lo) / ((hi - lo) || 1));
     else colour = routeColour(row[4]);
-    if (S.routeFilter != null && row && row[4] !== S.routeFilter) colour = "#d8d5cf";
+    if (S.routeFilter != null && row && row[4] !== S.routeFilter) colour = "#ebe8e2";
     ctx.fillStyle = colour;
     ctx.fillRect(f * cw, barTop, Math.max(cw - (cw > 3 ? 0.5 : 0), 0.6), barH);
   }
@@ -300,11 +422,13 @@ function renderStrip() {
     ctx.fillStyle = "rgba(180,82,12,0.13)";
     ctx.fillRect(f0 * cw, 2, (f1 - f0 + 1) * cw, H - 4);
   }
-  ctx.fillStyle = "#b4520c";
-  for (const w of st.progress.workers || []) {
-    if (w.current_frame == null || st.run.status !== "running") continue;
-    const x = (w.current_frame + 0.5) * cw;
-    ctx.beginPath(); ctx.moveTo(x - 5, 1); ctx.lineTo(x + 5, 1); ctx.lineTo(x, 10); ctx.fill();
+  if (isLive()) {
+    ctx.fillStyle = "#b4520c";
+    for (const w of st.progress.workers || []) {
+      if (w.current_frame == null) continue;
+      const x = (w.current_frame + 0.5) * cw;
+      ctx.beginPath(); ctx.moveTo(x - 5, 1); ctx.lineTo(x + 5, 1); ctx.lineTo(x, 10); ctx.fill();
+    }
   }
   if (S.selected != null) {
     const x = (S.selected + 0.5) * cw;
@@ -312,14 +436,19 @@ function renderStrip() {
     ctx.fillRect(x - 1, barTop - 3, 2, barH + 6);
   }
   ctx.fillStyle = "#6b6b70"; ctx.font = "10px system-ui";
-  const ticks = 10;
+  const ticks = Math.max(2, Math.min(10, Math.floor(W / 90)));
   for (let i = 0; i <= ticks; i++) {
     const f = Math.round(i * (n - 1) / ticks);
     const t = frameTime(f);
-    const label = t == null ? `${f}` : `${f} · ${(t / 1000).toFixed(1)} ns`;
+    const label = t == null ? `${f}` : `${(t / 1000).toFixed(t < 10000 ? 1 : 0)} ns`;
     ctx.textAlign = i === 0 ? "left" : i === ticks ? "right" : "center";
     ctx.fillText(label, (f + 0.5) * cw, H - 2);
   }
+  const colourBy = S.stripColour === "coupling" ? "log₁₀ T_DA (dark = weak, yellow = strong)"
+    : `route (the ${ROUTE_COLOURS.length} most frequent; beige = all others)`;
+  $("strip-hint").textContent = `One column per frame, coloured by ${colourBy}.` +
+    (isLive() ? " Light grey: still to compute; dark grey: no path; red: error." : "") +
+    " Click to select a frame; ← → step.";
 }
 
 function stripFrameAt(evt) {
@@ -334,57 +463,91 @@ function stripFrameAt(evt) {
 
 // ------------------------------------------------------------------ frame info
 
+function worstSteps(frame, k) {
+  const sc = stepsOf(frame);
+  if (!sc) return [];
+  return sc.c.map((c, i) => ({ i: i + 1, c, r: sc.r[i] })).sort((a, b) => a.c - b.c).slice(0, k);
+}
+function stepText(p, s) {
+  return `${atomLabel(p[0][s.i - 1])} → ${atomLabel(p[0][s.i])} (${TYPE_NAME[p[1][s.i]]}, ${num(s.r)} Å, log₁₀ ε ${num(s.c)})`;
+}
+
 function renderFrameInfo() {
   const box = $("frameinfo");
   if (S.selected == null) { box.textContent = "No frame selected yet."; return; }
   const row = framesById().get(S.selected);
   if (!row) { box.textContent = ""; return; }
-  const status = ["ok", "no path", "error"][row[3]];
+  const status = ["", "no path", "error"][row[3]];
   const t = row[1] != null ? `${(row[1] / 1000).toFixed(2)} ns` : "";
-  const route = S.state.routes.find((r) => r.id === row[4]);
-  let html = `<b>Frame ${row[0]}</b> · ${t} · ${status}`;
-  if (row[2]) html += ` · T_DA ${fmtSci(row[2])} (log₁₀ ${Math.log10(row[2]).toFixed(2)})`;
-  if (route) html += ` · <span class="sw" style="background:${routeColour(route.id)}"></span> ${route.label}`;
+  const route = S.routeById.get(row[4]);
+  let html = `<b>Frame ${row[0]}</b> · ${t}` + (status ? ` · ${status}` : "");
+  if (row[2]) html += ` · T_DA ${sci(row[2])} (log₁₀ ${num(Math.log10(row[2]))})`;
+  const nOk = okFrames().length || 1;
+  if (route) html += ` · <span class="sw" style="background:${routeColour(route.id)}"></span> route ${routeName(route.id)} <span class="muted">(${pct(route.count / nOk, 1)} of frames)</span>`;
   const p = S.state.paths[String(row[0])];
+  const worst = worstSteps(row[0], 1)[0];
+  if (p && worst) html += ` · weakest step: ${stepText(p, worst)}`;
   if (p) {
     const c = S.state.run.colors;
     const col = { c: c.covalent, h: c.hbond, t: c.through_space };
+    const sc = stepsOf(row[0]);
     const parts = p[0].map((aid, k) => {
-      const lab = atomLabel(aid);
+      const lab = esc(atomLabel(aid));
       if (k === 0) return lab;
-      return `<span class="bt" style="background:${col[p[1][k]]}55">${BOND_NAME[p[1][k]].replace("_", "-")}</span>${lab}`;
+      const cost = sc ? ` ${num(sc.r[k - 1])} Å ${num(sc.c[k - 1])}` : "";
+      return `<span class="bt" style="background:${col[p[1][k]]}55">${BOND_NAME[p[1][k]].replace("_", "-")}${cost}</span>${lab}`;
     });
-    html += `<div class="steps">${parts.join(" ")}</div>`;
+    html += `<details id="steps-details"${S.stepsOpen ? " open" : ""}><summary>Path: ${p[0].length} atoms, ${p[0].length - 1} steps` +
+      (route ? ` · route ${esc(route.label)}` : "") + `</summary><div class="steps">${parts.join(" ")}</div></details>`;
   }
   box.innerHTML = html;
+  const d = $("steps-details");
+  if (d) d.addEventListener("toggle", () => { S.stepsOpen = d.open; });
 }
 
 // ------------------------------------------------------------------ graph layout
 
-const ATOM_DX = 28;      // atom column spacing, room for 9.5 px atom names
-const ATOM_FONT = 9.5;
+/** Residues to draw: those on at least GRAPH_MIN_SHARE of the shown paths,
+ * plus every residue of the selected frame's path. */
+function visibleResidues(rows) {
+  const counts = new Map();
+  for (const row of rows) {
+    for (const r of new Set(S.state.paths[String(row[0])][0].map(resKeyOf))) counts.set(r, (counts.get(r) || 0) + 1);
+  }
+  const keep = new Set([...counts].filter(([, c]) => c >= GRAPH_MIN_SHARE * rows.length).map(([k]) => k));
+  const p = S.selected != null ? S.state.paths[String(S.selected)] : null;
+  if (p && S.mode === "frame") for (const a of p[0]) keep.add(resKeyOf(a));
+  return { keep, hidden: counts.size - [...counts.keys()].filter((k) => keep.has(k)).length };
+}
 
-function layout() {
+function layout(keep) {
   const st = S.state;
-  const W = Math.max(600, $("graph").parentNode.clientWidth || 800);
+  const W = Math.max(600, $("graph").clientWidth || 800);
   const atomsByRes = new Map();
   st.atoms.forEach((a, id) => {
     const k = `${a[4]}:${a[2]}`;
+    if (!keep.has(k)) return;
     if (!atomsByRes.has(k)) atomsByRes.set(k, []);
     atomsByRes.get(k).push(id);
   });
   for (const ids of atomsByRes.values()) ids.sort((x, y) => (st.atom_x[x] || 0) - (st.atom_x[y] || 0));
-  const lanes = [...new Set(st.residues.map((r) => r.lane))];
-  const maxLane = Math.max(1, ...lanes.map(Math.abs));
-  const laneH = 100;
+  // Lanes left empty by hidden residues are closed up, keeping their order
+  // (middle first, then alternately above and below).
+  const residues = st.residues.filter((r) => keep.has(r.key));
+  const used = [...new Set(residues.map((r) => r.lane))].sort((a, b) => Math.abs(a) - Math.abs(b) || b - a);
+  const laneOf = new Map(used.map((l, i) => [l, i === 0 ? 0 : Math.ceil(i / 2) * (i % 2 ? 1 : -1)]));
+  const maxLane = Math.max(1, ...[...laneOf.values()].map(Math.abs));
+  const laneH = S.level === "atom" ? 100 : 62;
   const H = (2 * maxLane + 1) * laneH + 20;
   const boxes = new Map();
   const perLane = new Map();
-  for (const r of st.residues) {
+  for (const r0 of residues) {
+    const r = { ...r0, lane: laneOf.get(r0.lane) };
     const n = (atomsByRes.get(r.key) || []).length;
     const cols = n > 9 ? Math.ceil(n / 2) : n;
-    const w = S.level === "atom" ? Math.max(58, cols * ATOM_DX + 12) : 78;
-    const h = S.level === "atom" ? (n > 9 ? 66 : 46) : 38;
+    const labelW = r.label.length * 6.4 + 14;
+    const w = S.level === "atom" ? Math.max(58, cols * 21 + 14, labelW) : Math.max(40, labelW);
+    const h = S.level === "atom" ? (n > 9 ? 58 : 44) : 16;
     const box = { key: r.key, r, w, h, n, cols, x: 0, y: H / 2 + r.lane * laneH - h / 2 };
     boxes.set(r.key, box);
     if (!perLane.has(r.lane)) perLane.set(r.lane, []);
@@ -407,7 +570,7 @@ function layout() {
     ids.forEach((id, i) => {
       const row = b.n > 9 ? Math.floor(i / b.cols) : 0;
       const col = b.n > 9 ? i % b.cols : i;
-      atomPos.set(id, { x: b.x + 6 + ATOM_DX / 2 + col * ATOM_DX, y: b.y + 27 + row * 22 });
+      atomPos.set(id, { x: b.x + 14 + col * 21, y: b.y + (b.n > 9 ? 26 + row * 20 : 28) });
     });
   }
   return { W: maxRight, H, boxes, atomPos, atomsByRes };
@@ -416,886 +579,372 @@ function layout() {
 function nodePoint(L, node) {
   if (S.level === "atom") return L.atomPos.get(node);
   const b = L.boxes.get(node);
-  return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  return b ? { x: b.x + b.w / 2, y: b.y + b.h / 2 } : null;
 }
 
-/* Quadratic Bézier of a drawn edge: {p, c, q} (start, control, end). */
-function edgeGeom(L, e, bend) {
+function edgePath(L, e, bend) {
   const p = nodePoint(L, e.a), q = nodePoint(L, e.b);
   if (!p || !q) return null;
   const sameRes = S.level === "atom" && resKeyOf(e.a) === resKeyOf(e.b);
   if (sameRes && Math.abs(p.y - q.y) < 1) {
-    return { p, q, c: { x: (p.x + q.x) / 2, y: p.y - 10 - Math.min(14, Math.abs(q.x - p.x) / 4) } };
+    const mx = (p.x + q.x) / 2, my = p.y - 10 - Math.min(14, Math.abs(q.x - p.x) / 4);
+    return `M${p.x},${p.y} Q${mx},${my} ${q.x},${q.y}`;
   }
   const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
   const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1;
-  // edges between atoms on one row bend more, so they do not run over the atoms between
-  // (upwards, away from the atom names; parallel edges keep their own side)
-  if (S.level === "atom" && Math.abs(dy) < 4) {
-    const up = dx > 0 ? -1 : 1;
-    bend = (bend < 0 ? -up : up) * (Math.abs(bend) < 1 ? 1.6 : Math.abs(bend) + 1.2);
-  }
   const off = bend * Math.min(40, len / 5);
-  return { p, q, c: { x: mx - dy / len * off, y: my + dx / len * off } };
+  return `M${p.x},${p.y} Q${mx - dy / len * off},${my + dx / len * off} ${q.x},${q.y}`;
 }
 
-function edgePath(L, e, bend) {
-  const g = edgeGeom(L, e, bend);
-  return g && `M${g.p.x},${g.p.y} Q${g.c.x},${g.c.y} ${g.q.x},${g.q.y}`;
-}
-
-/* Midpoint of the curve, and the unit normal pointing to its outer (bulging) side. */
-function edgeMid(g) {
-  const m = { x: (g.p.x + 2 * g.c.x + g.q.x) / 4, y: (g.p.y + 2 * g.c.y + g.q.y) / 4 };
-  let nx = g.c.x - m.x, ny = g.c.y - m.y, n = Math.hypot(nx, ny);
-  if (n < 0.5) {
-    const dx = g.q.x - g.p.x, dy = g.q.y - g.p.y, len = Math.hypot(dx, dy) || 1;
-    nx = dy / len; ny = -dx / len;
-    if (ny > 0) { nx = -nx; ny = -ny; }
-  } else { nx /= n; ny /= n; }
-  return { m, n: { x: nx, y: ny }, len: Math.hypot(g.q.x - g.p.x, g.q.y - g.p.y) };
-}
-
-/* The same curve as two halves, so that marker-mid puts the arrow at its middle. */
-function splitEdgePath(g) {
-  const { m } = edgeMid(g);
-  const c1 = { x: (g.p.x + g.c.x) / 2, y: (g.p.y + g.c.y) / 2 };
-  const c2 = { x: (g.c.x + g.q.x) / 2, y: (g.c.y + g.q.y) / 2 };
-  return `M${g.p.x},${g.p.y} Q${c1.x},${c1.y} ${m.x},${m.y} Q${c2.x},${c2.y} ${g.q.x},${g.q.y}`;
-}
-
-// Stroke width of a path step: grows with its cost, so weak links are fat.
-function costWidth(cost) { return cost == null ? 3.2 : 2 + 2.4 * Math.min(3, Math.max(0, cost)); }
-// Bond-type dash pattern scaled with the stroke width (round caps for dots).
-function dashFor(code, w) {
-  if (code === "h") return `${(1.6 * w).toFixed(1)} ${(2.2 * w).toFixed(1)}`;
-  if (code === "t") return `0.01 ${(1.9 * w).toFixed(1)}`;
-  return "";
-}
-function fmtEps(eps) { return eps == null ? "–" : (eps >= 1e-3 ? eps.toPrecision(3) : eps.toExponential(2)); }
-function fmtNeg(v) { return (v < 0 ? "−" : "") + Math.abs(v).toFixed(2); }
-
-function arrowMarker(defs, id, fill, size) {
-  const m = el("marker", { id, viewBox: "0 0 10 10", refX: 5, refY: 5, markerUnits: "userSpaceOnUse",
-    markerWidth: size, markerHeight: size, orient: "auto" }, defs);
-  el("path", { d: "M1,1.2 L9,5 L1,8.8 Z", fill, stroke: "#1d1d1f", "stroke-width": 1.1, "stroke-linejoin": "round" }, m);
-  return `url(#${id})`;
-}
-
-function graphText(parent, x, y, text, attrs = {}) {
-  const t = el("text", { x, y, "text-anchor": "middle", "dominant-baseline": "central", ...attrs }, parent);
-  t.textContent = text;
-  return t;
-}
-
-/* Rounded label with a leader line to (ax, ay); kept inside the drawing. */
-function graphBadge(parent, L, ax, ay, x, y, text) {
-  const g = el("g", { class: "badge" }, parent);
-  const line = el("line", { x1: ax, y1: ay, stroke: "#67000d", "stroke-width": 1.2 }, g);
-  const rect = el("rect", { rx: 4, fill: "#67000d" }, g);
-  const t = graphText(g, 0, 0, text, { "font-size": 10.5, "font-weight": 600, fill: "#fff" });
-  const w = t.getComputedTextLength() + 12, h = 17;
-  x = Math.max(w / 2 + 2, Math.min(L.W - w / 2 - 2, x));
-  y = Math.max(h / 2 + 2, Math.min(L.H - h / 2 - 2, y));
-  t.setAttribute("x", x); t.setAttribute("y", y + 0.5);
-  rect.setAttribute("x", x - w / 2); rect.setAttribute("y", y - h / 2);
-  rect.setAttribute("width", w); rect.setAttribute("height", h);
-  line.setAttribute("x2", x); line.setAttribute("y2", y);
-  return g;
-}
-
-function setHighlight(key) {
-  S.highlightEdge = S.highlightEdge === key ? null : key;
-  renderGraph(); renderLadder(); update3D();
-}
-
-/* The selected frame's path at the current level. Atom level: every step.
- * Residue level: the steps whose endpoints are in different residues (an
- * inter-residue edge costs its crossing step), plus per residue the steps
- * inside it. Each step carries `run`, log10 T_DA after it. */
-function framePathAtLevel(frame) {
-  const fs = frameSteps(frame);
-  if (!fs) return null;
-  let run = 0;
-  for (const s of fs.steps) { if (s.cost != null) run -= s.cost; s.run = fs.hasCosts ? run : null; }
-  const weakK = fs.weakest >= 0 ? fs.steps[fs.weakest].k : -1;
-  const edges = [], intra = new Map(), nodes = new Set();
-  for (const s of fs.steps) {
-    const na = S.level === "atom" ? s.a : resKeyOf(s.a), nb = S.level === "atom" ? s.b : resKeyOf(s.b);
-    nodes.add(na); nodes.add(nb);
-    if (na === nb && S.level === "residue") {
-      let r = intra.get(na);
-      if (!r) { r = { n: 0, cost: 0, codes: { c: 0, h: 0, t: 0 }, steps: [] }; intra.set(na, r); }
-      r.n += 1; r.codes[s.code] = (r.codes[s.code] || 0) + 1; r.steps.push(s);
-      if (s.cost != null) r.cost += s.cost;
-      continue;
-    }
-    edges.push({ ...s, na, nb, weakest: s.k === weakK });
-  }
-  return { fs, edges, intra, nodes, weakK, n: fs.steps.length };
-}
-
-function stepTip(s, fp) {
-  const head = `<b>${atomLabel(s.a)} → ${atomLabel(s.b)}</b> · ${BOND_NAME[s.code].replace("_", "-")}` +
-    ` · step ${s.k} of ${fp.n}` +
-    (S.level === "residue" ? `<br>crossing step ${resLabel(resKeyOf(s.a))} → ${resLabel(resKeyOf(s.b))}` : "");
-  if (s.cost == null) {
-    return head + `<br><i>no per-step cost for this frame (no coordinates)</i><br><i>click to highlight in 3D</i>`;
-  }
-  return head +
-    `<br>distance ${s.dist == null ? "–" : s.dist.toFixed(2) + " Å"}` +
-    `<br>ε = ${fmtEps(s.eps)} · cost −log₁₀ ε = ${s.cost.toFixed(3)}` +
-    `<br>${(100 * s.share).toFixed(1)}% of −log₁₀ T_DA (${fp.fs.total.toFixed(2)})` +
-    `<br>running log₁₀ T_DA after this step: ${fmtNeg(s.run)}` +
-    (s.weakest ? `<br><b>bottleneck</b>: the largest single-step cost on this path` : "") +
-    `<br><i>click to highlight in 3D</i>`;
+function setSeg(id, value) {
+  $(id).querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.v === value));
 }
 
 function renderGraph() {
   const svg = $("graph");
   svg.innerHTML = "";
   const st = S.state;
-  const super_ = S.mode === "super";
-  $("pathonly").disabled = super_;
   if (!st.residues.length) {
-    el("text", { x: 20, y: 40, fill: "#6b6b70" }, svg).textContent = "No pathway computed yet.";
-    renderGraphLegend(false, false, false);
+    txt(svg, 20, 40, "No pathway computed yet.", { fill: "#6b6b70" });
     return;
   }
-  const L = layout();
-  svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
-  // A drawing that would shrink below ~90 % is shown at full size in a
-  // scrolling box instead, so that labels stay readable.
-  const wrap = svg.parentNode, avail = wrap.clientWidth || L.W;
-  const fits = L.W <= avail * 1.1 && avail * L.H / L.W <= 620 / 0.9;
-  wrap.classList.toggle("scroll", !fits);
-  if (fits) {
-    svg.style.width = "";
-    svg.style.height = Math.min(620, Math.max(200, avail * L.H / L.W)) + "px";
-  } else {
-    svg.style.width = L.W + "px";
-    svg.style.height = L.H + "px";
-  }
-  const defs = el("defs", {}, svg);
   const rows = filteredFrames();
+  const vis = visibleResidues(rows);
+  const L = layout(vis.keep);
+  svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
+  svg.style.height = Math.min(620, Math.max(220, svg.clientWidth * L.H / L.W)) + "px";
   const agg = aggregate(rows, S.level, S.weight);
   const ink = "#1d1d1f";
 
-  const frameRow = S.selected != null ? framesById().get(S.selected) : null;
-  const fp = !super_ && frameRow && st.paths[String(frameRow[0])] ? framePathAtLevel(frameRow[0]) : null;
-  const costed = !!(fp && fp.fs.hasCosts);
-  const pathOnly = !!(fp && S.pathOnly);
-  const pathRes = new Set(fp ? fp.fs.steps.flatMap((s) => [resKeyOf(s.a), resKeyOf(s.b)]) : []);
-  const pathAtoms = new Set(fp ? fp.fs.steps.flatMap((s) => [s.a, s.b]) : []);
-  const usedRes = new Set([...agg.nodes.keys()].map((n) => (S.level === "atom" ? resKeyOf(n) : n)));
-
-  // residue boxes (positions never depend on the toggle, so frames do not reflow);
-  // their names go on a layer above the edges
-  const boxLayer = el("g", {}, svg), edgeLayer = el("g", {}, svg), boxText = el("g", { class: "boxtext" }, svg);
+  const labelJobs = [];
   for (const b of L.boxes.values()) {
-    const onPath = pathRes.has(b.key);
-    if (pathOnly && !onPath) continue;
-    const g = el("g", { class: "resbox" }, boxLayer);
-    const tg = el("g", {}, boxText);
-    if (!usedRes.has(b.key) && !onPath) { g.setAttribute("opacity", 0.35); tg.setAttribute("opacity", 0.35); }
+    const g = el("g", {}, svg);
     const visits = S.level === "residue" ? (agg.nodes.get(b.key) || 0) / (agg.total || 1) : 0;
     el("rect", {
       x: b.x, y: b.y, width: b.w, height: b.h, rx: 7,
-      fill: S.level === "residue" && !fp ? `rgba(29,29,31,${0.04 + 0.3 * visits})` : (onPath && fp ? "#f4f1ea" : "#faf9f6"),
-      stroke: onPath && fp ? "#a9a59c" : "#cfccc5",
+      fill: S.level === "residue" ? `rgba(29,29,31,${0.04 + 0.3 * visits})` : "#faf9f6",
+      stroke: "#cfccc5",
     }, g);
-    const label = el("text", { x: b.x + 7, y: b.y + 13, "font-size": 11, "font-weight": 600, fill: "#333" }, tg);
-    label.textContent = `${b.r.resname}${b.r.resid}`;
-    const inside = fp && costed && S.level === "residue" ? fp.intra.get(b.key) : null;
-    if (inside) {
-      const t = el("text", { x: b.x + 7, y: b.y + b.h - 6, "font-size": 10, fill: "#555" }, tg);
-      t.textContent = `inside ${inside.cost.toFixed(2)}`;
-    }
+    const residue = S.level === "residue";
+    // labels go on top of the edges, so the selected path never hides them
+    labelJobs.push(() => {
+      const lg = el("g", { "pointer-events": "none" }, svg);
+      txt(lg, residue ? b.x + b.w / 2 : b.x + 7, residue ? b.y - 4 : b.y + 12, b.r.label, {
+        "font-size": 11, "font-weight": 600, fill: "#333", "text-anchor": residue ? "middle" : "start", class: "lbl",
+      });
+    });
     g.addEventListener("mousemove", (evt) => {
       const n = agg.nodes.get(b.key);
-      let html = `<b>${b.r.resname}${b.r.resid}</b> (segid ${b.r.segid})`;
-      if (S.level === "residue" && n) html += `<br>on the path in ${(100 * n / agg.total).toFixed(1)}% of shown frames`;
-      const r = fp && S.level === "residue" ? fp.intra.get(b.key) : null;
-      if (fp && S.level === "residue" && onPath) {
-        if (!r) html += `<br>frame ${S.selected}: no step inside this residue`;
-        else {
-          const kinds = Object.entries(r.codes).filter(([, v]) => v).map(([c, v]) => `${v} ${BOND_NAME[c].replace("_", "-")}`).join(", ");
-          html += `<br>frame ${S.selected}: ${r.n} step(s) inside this residue (${kinds})`;
-          if (costed) {
-            html += `<br>Σ −log₁₀ ε inside = ${r.cost.toFixed(3)} (ε product ${fmtEps(10 ** -r.cost)})` +
-              `<br>${(100 * r.cost / fp.fs.total).toFixed(1)}% of −log₁₀ T_DA (${fp.fs.total.toFixed(2)})`;
-          }
-        }
-      }
-      showTip(evt, html);
+      showTip(evt, `<b>${esc(b.r.label)}</b> (${esc(b.r.resname)} ${b.r.resid}, segid ${esc(b.r.segid)})` +
+        (n ? `<br>on the path in ${(100 * n / agg.total).toFixed(1)}% of shown frames` : ""));
     });
     g.addEventListener("mouseleave", hideTip);
   }
 
+  const edgeLayer = el("g", {}, svg);
   const maxW = Math.max(...[...agg.edges.values()].map((e) => e.w), 1e-300);
+  const frameRow = S.selected != null ? framesById().get(S.selected) : null;
+  const framePath = frameRow ? st.paths[String(frameRow[0])] : null;
 
-  // bend parallel edges between the same pair
   const pairCount = new Map();
-  const edges = [...agg.edges.values()].sort((x, y) => x.w - y.w);
+  const edges = [...agg.edges.values()].filter((e) => nodePoint(L, e.a) && nodePoint(L, e.b)).sort((x, y) => x.w - y.w);
   for (const e of edges) {
     const pk = [e.a, e.b].sort().join("|");
     const k = pairCount.get(pk) || 0;
     pairCount.set(pk, k + 1);
     e.bend = k === 0 ? 0.35 : (k % 2 ? -1 : 1) * (0.35 + 0.5 * Math.ceil(k / 2));
   }
-  const superCosts = super_ && hasCosts();
-  if (!pathOnly) {
-    for (const e of edges) {
-      const d = edgePath(L, e, e.bend);
-      if (!d) continue;
-      const frac = e.w / (agg.total || 1);
-      const rel = e.w / maxW;
-      const mean = e.cw > 0 ? e.cs / e.cw : null;
-      const key = `${e.a}>${e.b}`;
-      if (super_) {
-        const width = 1 + 6.5 * rel;
-        const opacity = superCosts ? 0.2 + 0.8 * Math.sqrt(rel) : 0.1 + 0.9 * Math.sqrt(rel);
-        if (S.highlightEdge === key) {
-          el("path", { d, fill: "none", stroke: "#ff2d55", "stroke-width": width + 6, "stroke-linecap": "round" }, edgeLayer);
-        }
-        if (superCosts) {
-          el("path", { d, fill: "none", stroke: ink, "stroke-opacity": opacity * 0.75, "stroke-width": width + 1.6,
-            "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round" }, edgeLayer);
-        }
-        el("path", {
-          d, fill: "none", stroke: superCosts ? costColour(mean) : ink,
-          "stroke-opacity": superCosts ? Math.min(1, opacity + 0.2) : opacity, "stroke-width": width,
-          "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
-        }, edgeLayer);
-      } else {
-        el("path", {
-          d, fill: "none", stroke: S.highlightEdge === key ? "#ff2d55" : "#9b978f",
-          "stroke-opacity": S.highlightEdge === key ? 1 : 0.14, "stroke-width": S.highlightEdge === key ? 2.5 : 1.2,
-          "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
-        }, edgeLayer);
-      }
-      const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": 10, class: super_ ? "hit-path" : "hit-bg" }, edgeLayer);
-      hit.style.cursor = "pointer";
-      hit.addEventListener("mousemove", (evt) => {
-        const meanLog = e.logs.length ? (e.logs.reduce((a, b) => a + b, 0) / e.logs.length).toFixed(2) : "–";
-        const a = S.level === "atom" ? atomLabel(e.a) : resLabel(e.a);
-        const b = S.level === "atom" ? atomLabel(e.b) : resLabel(e.b);
-        let html = `<b>${a} → ${b}</b> · ${BOND_NAME[e.code].replace("_", "-")}` +
-          (S.level === "residue" ? " (crossing step)" : "") +
-          `<br>used in ${e.n} of ${agg.nFrames} shown frame(s) (${(100 * e.n / (agg.nFrames || 1)).toFixed(1)}%)` +
-          (S.weight === "t2" ? `, ${(100 * frac).toFixed(1)}% of ΣT_DA²` : "");
-        if (e.nc) {
-          html += `<br>${S.weight === "t2" ? "T_DA²-weighted mean" : "mean"} cost when used: −log₁₀ ε = ${mean == null ? "–" : mean.toFixed(3)}` +
-            (mean == null ? "" : ` (ε ${fmtEps(10 ** -mean)}, geometric mean)`) +
-            `<br>range ${e.cmin.toFixed(3)}–${e.cmax.toFixed(3)} over ${e.nc} frame(s)` +
-            (e.nc < e.n ? ` (no cost data for ${e.n - e.nc})` : "") +
-            `<br><i>conditional on being used: frames that avoid this jump do not count</i>`;
-        } else if (hasCosts()) html += `<br>no per-step cost data for these frames`;
-        html += `<br>mean log₁₀ T_DA of those frames: ${meanLog}<br><i>click to highlight in 3D</i>`;
-        showTip(evt, html);
-      });
-      hit.addEventListener("mouseleave", hideTip);
-      hit.addEventListener("click", () => setHighlight(key));
-    }
-  }
-
-  // selected frame on top: colour and width by cost, arrows donor → acceptor
-  const labelLayer = el("g", {}, svg);
-  const badges = [];
-  if (fp) {
-    const c = st.run.colors, vmd = { c: c.covalent, h: c.hbond, t: c.through_space };
-    fp.edges.forEach((s, i) => {
-      const ag = agg.edges.get(`${s.na}>${s.nb}>${s.code}`);
-      const g = edgeGeom(L, { a: s.na, b: s.nb }, ag ? ag.bend : 0.35);
-      if (!g) return;
-      const w = costed ? costWidth(s.cost) : 3.2;
-      const colour = costed ? costColour(s.cost) : vmd[s.code];
-      const dash = costed ? dashFor(s.code, w) : (DASH[s.code] || "");
-      const cap = s.code === "h" ? "butt" : "round";
-      const d = splitEdgePath(g);
-      const key = `${s.a}>${s.b}`;
-      if (S.highlightEdge === key) {
-        el("path", { d, fill: "none", stroke: "#ff2d55", "stroke-width": w + 7, "stroke-linecap": "round" }, edgeLayer);
-      }
-      el("path", { d, fill: "none", stroke: ink, "stroke-width": w + 2.2, "stroke-linecap": cap,
-        "stroke-dasharray": dash }, edgeLayer);
-      const mid = edgeMid(g);
-      const top = el("path", { d, fill: "none", stroke: colour, "stroke-width": w, "stroke-linecap": cap,
-        "stroke-dasharray": dash }, edgeLayer);
-      if (mid.len > 40) top.setAttribute("marker-mid", arrowMarker(defs, `arw${i}`, colour, 7 + 0.9 * w));
-      const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": Math.max(10, w + 4), class: "hit-path" }, labelLayer);
-      hit.style.cursor = "pointer";
-      hit.addEventListener("mousemove", (evt) => showTip(evt, stepTip(s, fp)));
-      hit.addEventListener("mouseleave", hideTip);
-      hit.addEventListener("click", () => setHighlight(key));
-      if (!costed) return;
-      const off = w / 2 + 9;
-      if (s.weakest) {
-        badges.push({ ax: mid.m.x + mid.n.x * w / 2, ay: mid.m.y + mid.n.y * w / 2,
-          x: mid.m.x + mid.n.x * (off + 14), y: mid.m.y + mid.n.y * (off + 14), s });
-      } else if (s.code !== "c" || S.level === "residue") {
-        graphText(labelLayer, mid.m.x + mid.n.x * off, mid.m.y + mid.n.y * off, s.cost.toFixed(2),
-          { class: "costlabel", "font-size": 10, "font-weight": 600, fill: "#3a3733" });
-      }
+  const super_ = S.mode === "super";
+  for (const e of edges) {
+    const d = edgePath(L, e, e.bend);
+    if (!d) continue;
+    const frac = e.w / (agg.total || 1);
+    const rel = e.w / maxW;
+    const opacity = super_ ? 0.1 + 0.9 * Math.sqrt(rel) : 0.12;
+    const width = super_ ? 1 + 6.5 * rel : 1.2;
+    const path = el("path", {
+      d, fill: "none", stroke: super_ ? ink : "#9b978f",
+      "stroke-opacity": opacity, "stroke-width": width,
+      "stroke-dasharray": DASH[e.code] || "", "stroke-linecap": "round",
+    }, edgeLayer);
+    const key = `${e.a}>${e.b}`;
+    if (S.highlightEdge === key) { path.setAttribute("stroke", "#b4520c"); path.setAttribute("stroke-opacity", 1); }
+    const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": 10 }, edgeLayer);
+    hit.style.cursor = "pointer";
+    hit.addEventListener("mousemove", (evt) => {
+      const m = e.logs.length ? num(mean(e.logs)) : "–";
+      const a = S.level === "atom" ? atomLabel(e.a) : resLabel(e.a);
+      const b = S.level === "atom" ? atomLabel(e.b) : resLabel(e.b);
+      showTip(evt, `<b>${esc(a)} → ${esc(b)}</b> · ${TYPE_NAME[e.code] || ""}<br>` +
+        `${e.n} frame(s)${S.weight === "t2" ? `, ${(100 * frac).toFixed(1)}% of ΣT_DA²` : ` (${(100 * frac).toFixed(1)}% of shown)`}` +
+        `<br>mean log₁₀ T_DA of those frames: ${m}` + (S.level === "atom" ? "<br><i>click to highlight in 3D</i>" : ""));
     });
-    // residue level: a bottleneck inside a residue is marked on its box
-    if (costed && S.level === "residue" && fp.weakK > 0 && !fp.edges.some((s) => s.weakest)) {
-      const s = fp.fs.steps[fp.fs.weakest], b = L.boxes.get(resKeyOf(s.a));
-      if (b) badges.push({ ax: b.x + b.w / 2, ay: b.y, x: b.x + b.w / 2, y: b.y - 16, s, inside: true });
+    hit.addEventListener("mouseleave", hideTip);
+    hit.addEventListener("click", () => {
+      if (S.level !== "atom") return;
+      S.highlightEdge = S.highlightEdge === key ? null : key;
+      renderGraph(); update3D();
+    });
+  }
+
+  if (!super_ && framePath) {
+    const [ids, codes] = framePath;
+    const c = st.run.colors, col = { c: c.covalent, h: c.hbond, t: c.through_space };
+    for (let k = 1; k < ids.length; k++) {
+      let a = ids[k - 1], b = ids[k];
+      if (S.level === "residue") { a = resKeyOf(a); b = resKeyOf(b); if (a === b) continue; }
+      const e = agg.edges.get(`${a}>${b}>${codes[k]}`) || { a, b, code: codes[k], bend: 0.35 };
+      const d = edgePath(L, e, e.bend || 0.35);
+      if (!d) continue;
+      el("path", { d, fill: "none", stroke: "#1d1d1f", "stroke-width": 5.5, "stroke-linecap": "round",
+        "stroke-dasharray": DASH[codes[k]] || "", "pointer-events": "none" }, edgeLayer);
+      el("path", { d, fill: "none", stroke: col[codes[k]], "stroke-width": 3.2, "stroke-linecap": "round",
+        "stroke-dasharray": DASH[codes[k]] || "", "pointer-events": "none" }, edgeLayer);
     }
   }
 
-  // atoms
   if (S.level === "atom") {
+    const onPath = new Set(framePath && !super_ ? framePath[0] : []);
     for (const [id, p] of L.atomPos) {
-      const on = pathAtoms.has(id);
-      if (pathOnly && !on) continue;
       const frac = (agg.nodes.get(id) || 0) / (agg.total || 1);
       const g = el("g", {}, svg);
       el("circle", {
-        cx: p.x, cy: p.y, r: on ? 5.5 : 4.5,
-        fill: super_ ? `rgba(29,29,31,${0.12 + 0.88 * frac})` : (on ? ink : "#fff"),
+        cx: p.x, cy: p.y, r: onPath.has(id) ? 5.5 : 4.5,
+        fill: super_ ? `rgba(29,29,31,${0.12 + 0.88 * frac})` : (onPath.has(id) ? "#1d1d1f" : "#fff"),
         stroke: "#555", "stroke-width": 1,
       }, g);
-      const t = el("text", { x: p.x, y: p.y + 15, "font-size": ATOM_FONT, "text-anchor": "middle",
-        fill: on && fp ? "#1d1d1f" : "#555", class: "atomname" }, g);
-      t.textContent = st.atoms[id][3];
-      g.addEventListener("mousemove", (evt) => {
-        let html = `<b>${atomLabel(id)}</b><br>on the path in ${(100 * frac).toFixed(1)}% of shown frames`;
-        if (fp && on) {
-          const k = fp.fs.steps.findIndex((s) => s.b === id);
-          const role = k < 0 ? "donor" : (k === fp.fs.steps.length - 1 ? "acceptor" : `atom ${k + 1} of ${fp.n + 1}`);
-          html += `<br>frame ${S.selected}: ${role} on its best path`;
-          if (k >= 0 && fp.fs.steps[k].run != null) {
-            html += `<br>log₁₀ of the ε product from the donor to here: ${fmtNeg(fp.fs.steps[k].run)}`;
-          }
-        }
-        showTip(evt, html);
-      });
+      txt(g, p.x, p.y + 14, st.atoms[id][3], { "font-size": 7.5, "text-anchor": "middle", fill: "#555" });
+      g.addEventListener("mousemove", (evt) => showTip(evt,
+        `<b>${esc(atomLabel(id))}</b><br>on the path in ${(100 * frac).toFixed(1)}% of shown frames`));
       g.addEventListener("mouseleave", hideTip);
     }
   }
-  for (const bd of badges) {
-    const s = bd.s;
-    const g = graphBadge(svg, L, bd.ax, bd.ay, bd.x, bd.y,
-      `bottleneck${bd.inside ? " (inside)" : ""}: ${s.cost.toFixed(2)} · ${(100 * s.share).toFixed(0)}%`);
-    g.addEventListener("mousemove", (evt) => showTip(evt, stepTip({ ...s, weakest: true }, fp)));
-    g.addEventListener("mouseleave", hideTip);
-  }
 
-  // filter text and legend
-  const bits = [];
-  if (S.window) bits.push(`time ${(S.window[0] / 1000).toFixed(1)}–${(S.window[1] / 1000).toFixed(1)} ns`);
-  if (S.routeFilter != null) bits.push(`route: ${S.state.routes.find((r) => r.id === S.routeFilter)?.label}`);
-  let info;
-  if (super_) info = `Superimposed over ${rows.length} frame(s)`;
-  else if (!fp) info = `Frame ${S.selected ?? "–"}: no path · all ${rows.length} shown frame(s) in grey`;
-  else {
-    info = `Frame ${S.selected}: ${fp.n} steps` +
-      (costed ? `, Σ −log₁₀ ε = ${fp.fs.total.toFixed(2)} = −log₁₀ T_DA` : ", no per-step costs (no coordinates)") +
-      (pathOnly ? " · only this path shown" : ` · on top of all ${rows.length} shown frame(s) in grey`);
-  }
-  $("filterinfo").textContent = info + (bits.length && (super_ || !pathOnly) ? " · restricted to " + bits.join(", ") : "") +
-    (fits ? "" : " · large graph: scroll to see all of it");
-  // bring the selected frame's path into view once per selection, if it is off screen
-  if (!fits && fp && S.graphScrolledFor !== `${S.selected}|${S.level}`) {
-    S.graphScrolledFor = `${S.selected}|${S.level}`;
-    const pts = [...fp.nodes].map((n) => nodePoint(L, n)).filter(Boolean);
-    const x0 = Math.min(...pts.map((q) => q.x)), x1 = Math.max(...pts.map((q) => q.x));
-    const y0 = Math.min(...pts.map((q) => q.y)), y1 = Math.max(...pts.map((q) => q.y));
-    const seen = x0 >= wrap.scrollLeft && x1 <= wrap.scrollLeft + wrap.clientWidth &&
-      y0 >= wrap.scrollTop && y1 <= wrap.scrollTop + wrap.clientHeight;
-    if (!seen) {
-      wrap.scrollLeft = Math.max(0, (x0 + x1) / 2 - wrap.clientWidth / 2);
-      wrap.scrollTop = Math.max(0, (y0 + y1) / 2 - wrap.clientHeight / 2);
-    }
-  }
-  renderGraphLegend(super_, costed, superCosts);
-}
-
-/* Cost of a covalent step as the run computed it (it depends only on the
- * run's parameters), or null if no frame has per-step costs. */
-function covalentCost() {
-  for (const [f, costs] of Object.entries(S.state.step_costs || {})) {
-    const p = S.state.paths[f];
-    if (!p) continue;
-    const k = p[1].indexOf("c", 1);
-    if (k > 0) return costs[k - 1];
-  }
-  return null;
-}
-
-function renderGraphLegend(super_, costed, superCosts) {
+  for (const job of labelJobs) job();
+  $("filterinfo").textContent = (super_ ? `Superimposed over ${rows.length} frame(s)` : `Frame ${S.selected ?? "–"} on top of all ${rows.length} shown frame(s)`) +
+    filterText() + (vis.hidden ? ` · ${vis.hidden} residue(s) on fewer than ${pct(GRAPH_MIN_SHARE)} of these paths not drawn` : "");
   const legend = $("graph-legend");
   legend.innerHTML = "";
-  const cov = covalentCost();
-  const add = (html, cls) => {
+  for (const code of ["c", "h", "t"]) {
     const span = document.createElement("span");
-    if (cls) span.className = cls;
-    span.innerHTML = html;
+    span.innerHTML = `<svg width="34" height="10"><line x1="2" y1="5" x2="32" y2="5" stroke="#1d1d1f" stroke-width="2.5" stroke-dasharray="${DASH[code]}"/></svg> ${TYPE_NAME[code]}`;
     legend.appendChild(span);
-    return span;
-  };
-  if (costed || superCosts) {
-    // colour bar over the fixed domain -log10 eps 0..2, with eps underneath
-    const w = 200, x0 = 8, x1 = w - 14;
-    const stops = [0, 0.25, 0.5, 0.75, 1].map((t) =>
-      `<stop offset="${t}" stop-color="${costColour(COST_DOMAIN[0] + t * (COST_DOMAIN[1] - COST_DOMAIN[0]))}"/>`).join("");
-    const ticks = [0, 0.5, 1, 1.5, 2].map((v) => {
-      const x = x0 + (x1 - x0) * v / COST_DOMAIN[1];
-      const eps = { 0: "1", 0.5: "0.32", 1: "0.1", 1.5: "0.032", 2: "≤0.01" }[v];
-      return `<line x1="${x}" y1="13" x2="${x}" y2="25" stroke="#6b6b70"/>` +
-        `<text x="${x}" y="10" text-anchor="middle">${v === 2 ? "≥2" : v}</text>` +
-        `<text x="${x}" y="36" text-anchor="middle">${eps}</text>`;
-    }).join("");
-    const covX = cov == null ? null : x0 + (x1 - x0) * Math.min(cov, COST_DOMAIN[1]) / COST_DOMAIN[1];
-    add(`<span class="cbtitle">${super_ ? "mean step cost when used" : "step cost"}<br>−log₁₀ ε<br><span class="cbsub">ε</span></span>` +
-      `<svg class="costbar" width="${w}" height="40"><defs><linearGradient id="graph-costgrad">${stops}</linearGradient></defs>` +
-      `<rect x="${x0}" y="14" width="${x1 - x0}" height="10" fill="url(#graph-costgrad)" stroke="#cfccc5"/>` +
-      (covX == null ? "" : `<path d="M${covX},14 l-3,-4 h6 z" fill="#1d1d1f"><title>covalent step</title></path>`) + `${ticks}</svg>`, "costbar-wrap");
   }
-  const dashes = [["c", "covalent"], ["h", "H-bond"], ["t", "through-space"]].map(([code, name]) =>
-    `<span><svg width="34" height="10"><line x1="3" y1="5" x2="31" y2="5" stroke="#1d1d1f" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="${DASH[code]}"/></svg> ${name}</span>`).join("");
-  add(dashes, "dashes");
-  if (super_) {
-    add(superCosts
-      ? "Width = how often the jump is used. Colour = its mean −log₁₀ ε over the frames that use it (= geometric-mean ε; weighted by T_DA² when weight is T_DA²); grey = no cost data."
-      : "Darker and thicker = jump used in more frames.", "legend-note");
-  } else if (costed) {
-    add("Colour and width = step cost −log₁₀ ε (thick and dark = weak link); arrows point donor → acceptor. " +
-      `Numbers are step costs${cov == null ? "" : ` (covalent steps ${cov.toFixed(2)}, ▾ on the bar, are not labelled)`}. ` +
-      "<b>Bottleneck</b> = the largest single-step cost; % = its share of −log₁₀ T_DA." +
-      (S.level === "residue" ? " “inside” = Σ cost of the steps within a residue." : "") +
-      (S.pathOnly ? "" : " Grey = every jump in the shown frames."), "legend-note");
-  } else {
-    add("Coloured = the selected frame's path (VMD colours), arrows donor → acceptor" +
-      (S.pathOnly ? "" : "; grey = every jump in the shown frames") +
-      (hasCosts() ? "" : ". No per-step costs in this run (no coordinates)."), "legend-note");
-  }
+  const span = document.createElement("span");
+  span.textContent = super_ ? "Darker and thicker = jump used in more frames"
+    : "Coloured = the selected frame's path (VMD colours); grey = every jump seen" +
+      (S.level === "residue" ? "; darker box = residue on more paths" : "");
+  legend.appendChild(span);
 }
 
-// ------------------------------------------------------------------ decay ladder
-
-// A waterfall of the selected frame's best path. x runs along the path (donor
-// left, acceptor right); y is the running log10 of the product of the step
-// couplings, Σ log10 eps, which starts at 0 at the donor and ends at
-// log10 T_DA at the acceptor. Each bar is one step and drops by its cost
-// -log10 eps. Runs of consecutive covalent steps inside one residue are drawn
-// as one stacked bar so the eye goes to the non-covalent jumps.
-
-const LADDER_BOND = { c: "covalent", h: "H-bond", t: "through-space" };
-const LADDER_SHORT = { c: "cov", h: "H-bond", t: "space" };
-
-/* Segments of a frameSteps() result: [{steps, code, merged, before, after,
- * cost}] with before/after the running Σ cost (= -running log10) around the
- * segment. Each step also gets before/after. */
-function ladderSegments(fs) {
-  const segs = [];
-  for (const s of fs.steps) {
-    const intra = s.code === "c" && resKeyOf(s.a) === resKeyOf(s.b);
-    const last = segs[segs.length - 1];
-    if (intra && last && last.intra && resKeyOf(last.steps[0].a) === resKeyOf(s.a)) last.steps.push(s);
-    else segs.push({ steps: [s], intra, code: s.code });
-  }
-  let run = 0;
-  for (const g of segs) {
-    g.before = run;
-    for (const s of g.steps) { s.before = run; run += s.cost; s.after = run; }
-    g.after = run;
-    g.cost = g.after - g.before;
-    g.merged = g.steps.length > 1;
-  }
-  return segs;
+function filterText() {
+  const bits = [];
+  if (S.window) bits.push(`time ${(S.window[0] / 1000).toFixed(1)}–${(S.window[1] / 1000).toFixed(1)} ns`);
+  if (S.routeFilter != null) bits.push(`route ${routeName(S.routeFilter)}`);
+  return bits.length ? " · restricted to " + bits.join(", ") : "";
 }
 
-/* "HM1 925" rather than resLabel's "HM1925" when the residue name ends in a digit. */
-function ladderResLabel(rkey) {
-  const r = S.state.residues.find((x) => x.key === rkey);
-  if (!r) return rkey;
-  return /\d$/.test(r.resname) ? `${r.resname} ${r.resid}` : `${r.resname}${r.resid}`;
-}
-function fmtEps(e) { return e >= 1e-3 ? e.toPrecision(3) : e.toExponential(2); }
-function fmtLog(v) { return (v <= -0.0005 ? "−" + (-v).toFixed(3) : (0).toFixed(3)); }
-
-function ladderStepTip(s, fs, header) {
-  const dist = s.dist != null ? `${s.dist.toFixed(2)} Å` : "–";
-  return (header ? header + "<br>" : "") +
-    `<b>${atomLabel(s.a)} → ${atomLabel(s.b)}</b> · ${LADDER_BOND[s.code]}<br>` +
-    `distance ${dist} · ε = ${fmtEps(s.eps)}<br>` +
-    `cost −log₁₀ ε = ${s.cost.toFixed(3)} (${(100 * s.share).toFixed(1)}% of −log₁₀ T_DA = ${fs.total.toFixed(3)})<br>` +
-    `running log₁₀ ∏ε after this step: ${fmtLog(-s.after)}<br><i>click to highlight in graph and 3D</i>`;
-}
-
-function ladderMessage(svg, text) {
-  svg.style.display = "none";
-  const box = $("ladder-summary");
-  box.innerHTML = "";
-  const div = document.createElement("div");
-  div.className = "ladder-msg";
-  div.textContent = text;
-  box.appendChild(div);
-}
-
-function renderLadder() {
-  const svg = $("ladder"), summary = $("ladder-summary"), legend = $("ladder-legend");
-  svg.innerHTML = ""; summary.innerHTML = ""; legend.innerHTML = "";
-  delete svg.dataset.end; delete svg.dataset.logt;
-  svg.style.display = "";
-  const st = S.state;
-  if (S.selected == null) { ladderMessage(svg, "No frame selected yet."); return; }
-  const row = framesById().get(S.selected);
-  if (!row || row[3] !== 0 || !st.paths[String(S.selected)]) {
-    ladderMessage(svg, `Frame ${S.selected} has no pathway (${row ? ["ok", "no path", "error"][row[3]] : "not computed"}), so there is nothing to decompose.`);
-    return;
-  }
-  if (!hasCosts()) {
-    ladderMessage(svg, "No per-step couplings for this run: they are computed from the atom coordinates, and this run has none. " +
-      `Only this frame's total is known: log₁₀ T_DA = ${fmtLog(Math.log10(row[2]))}.`);
-    return;
-  }
-  const fs = frameSteps(S.selected);
-  if (!fs || !fs.hasCosts) {
-    ladderMessage(svg, `No per-step couplings for frame ${S.selected} (no coordinates for it, or its step costs did not reproduce T_DA). ` +
-      `Its total: log₁₀ T_DA = ${fmtLog(Math.log10(row[2]))}.`);
-    return;
-  }
-  const segs = ladderSegments(fs);
-  const logT = Math.log10(row[2]);
-  const end = -fs.total;
-  svg.dataset.end = end; svg.dataset.logt = logT;
-
-  // --- geometry
-  const W = Math.max(600, svg.clientWidth || 1000);
-  const n = segs.length;
-  const m = { l: 56, r: 128, t: 26, b: 0 };
-  const slot = (W - m.l - m.r) / n;
-  const barW = Math.max(4, Math.min(46, slot * 0.62));
-  const X = (i) => m.l + i * slot;              // node i: boundary before segment i
-
-  // residue groups over nodes (node 0 = donor atom, node j+1 = end of segment j)
-  const nodeAtoms = [segs[0].steps[0].a, ...segs.map((g) => g.steps[g.steps.length - 1].b)];
-  const groups = [];
-  nodeAtoms.forEach((aid, i) => {
-    const rk = resKeyOf(aid), last = groups[groups.length - 1];
-    if (last && last.rk === rk) last.i1 = i; else groups.push({ rk, i0: i, i1: i });
-  });
-  const charW = 6.1, rowsEnd = [];
-  for (const g of groups) {
-    g.label = ladderResLabel(g.rk);
-    g.cx = (X(g.i0) + X(g.i1)) / 2;
-    const half = g.label.length * charW / 2;
-    g.cx = Math.max(m.l - 20 + half, Math.min(W - 4 - half, g.cx));
-    let r = 0;
-    while (rowsEnd[r] != null && rowsEnd[r] > g.cx - half - 6) r++;
-    rowsEnd[r] = g.cx + half;
-    g.row = r;
-  }
-  const plotH = 220, labelBand = 40;            // bar labels below the bars
-  m.b = labelBand + 14 + 14 * rowsEnd.length + 18;
-  const H = m.t + plotH + m.b;
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.style.height = H + "px";
-
-  const lo = Math.min(end, logT);
-  const span = Math.ceil(-lo + 1e-9);
-  const yMin = -Math.max(1, span);
-  const Y = (v) => m.t + (0 - v) / (0 - yMin) * plotH;
-  const yBase = m.t + plotH;
-
-  // --- axes
-  const ax = el("g", { class: "axis" }, svg);
-  const tickStep = span > 20 ? 4 : span > 8 ? 2 : span > 3 ? 1 : 0.5;
-  for (let v = 0; v >= yMin - 1e-9; v -= tickStep) {
-    el("line", { x1: m.l, x2: W - m.r + 6, y1: Y(v), y2: Y(v), "stroke-opacity": v === 0 ? 0.9 : 0.45 }, ax);
-    el("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end" }, ax).textContent = v === 0 ? "0" : "−" + (-v);
-  }
-  const yMid = m.t + plotH / 2;
-  el("text", { x: 12, y: yMid, transform: `rotate(-90 12 ${yMid})`, "text-anchor": "middle" }, ax)
-    .textContent = "running log₁₀ ∏ε";
-
-  // --- residue brackets along the bottom
-  const resTop = yBase + labelBand + 8;
-  const rg = el("g", { class: "axis" }, svg);
-  for (const g of groups) {
-    const x0 = X(g.i0), x1 = X(g.i1);
-    if (x1 - x0 > 1) {
-      el("path", { d: `M${x0},${resTop - 4} V${resTop} H${x1} V${resTop - 4}`, fill: "none", stroke: "#a9a59c" }, rg);
-    } else {
-      el("line", { x1: x0, x2: x0, y1: resTop - 5, y2: resTop + 1, stroke: "#a9a59c" }, rg);
-    }
-    const ty = resTop + 12 + 14 * g.row;
-    if (g.row > 0) el("line", { x1: (x0 + x1) / 2, x2: g.cx, y1: resTop + 1, y2: ty - 9, stroke: "#d6d3cc" }, rg);
-    const t = el("text", { x: g.cx, y: ty, "text-anchor": "middle", "font-size": 10.5, fill: "#444" }, rg);
-    t.textContent = g.label;
-  }
-  el("text", { x: W - m.r + 6, y: resTop + 12 + 14 * rowsEnd.length + 2, "text-anchor": "end" }, rg)
-    .textContent = "path from donor (left) to acceptor (right), grouped by residue";
-
-  // --- staircase: connectors at the running level between bars
-  const conn = el("g", {}, svg);
-  const lineAt = (x1, x2, v) => el("line", { x1, x2, y1: Y(v), y2: Y(v), stroke: "#8c887f", "stroke-width": 1 }, conn);
-  for (let j = 0; j < n; j++) {
-    const cx = X(j + 0.5);
-    lineAt(j === 0 ? X(0) : X(j - 0.5) + barW / 2, cx - barW / 2, -segs[j].before);
-  }
-  lineAt(X(n - 0.5) + barW / 2, W - m.r + 6, end);
-  for (const x of [X(0), X(n)]) {
-    const v = x === X(0) ? 0 : end;
-    el("circle", { cx: x, cy: Y(v), r: 3.2, fill: "#1d1d1f" }, conn);
-  }
-  el("text", { x: X(0) + 5, y: Y(0) - 6, "font-size": 10.5, fill: "#6b6b70" }, conn).textContent = "donor";
-
-  // --- bars
-  const bars = el("g", {}, svg);
-  const weakest = fs.steps[fs.weakest];
-  const hlKey = S.highlightEdge;
-  segs.forEach((g, j) => {
-    const cx = X(j + 0.5), x0 = cx - barW / 2;
-    const gEl = el("g", {}, bars);
-    // per-step fills, stacked
-    for (const s of g.steps) {
-      const y0 = Y(-s.before), y1 = Y(-s.after);
-      el("rect", { x: x0, y: y0, width: barW, height: Math.max(0.8, y1 - y0), fill: costColour(s.cost) }, gEl);
-    }
-    for (const s of g.steps.slice(1)) {
-      el("line", { x1: x0, x2: x0 + barW, y1: Y(-s.before), y2: Y(-s.before), stroke: "#1d1d1f", "stroke-opacity": 0.35, "stroke-width": 0.7 }, gEl);
-    }
-    const top = Y(-g.before), h = Math.max(0.8, Y(-g.after) - top);
-    const isWeak = g.steps.includes(weakest);
-    el("rect", { x: x0, y: top, width: barW, height: h, fill: "none", stroke: "#1d1d1f",
-      "stroke-width": isWeak && !g.merged ? 2.4 : 1.1, "stroke-dasharray": DASH[g.code] || "" }, gEl);
-    // highlighted edge (shared with the graph and 3D)
-    for (const s of g.steps) {
-      if (`${s.a}>${s.b}` !== hlKey) continue;
-      const y0 = Y(-s.before), y1 = Y(-s.after);
-      el("rect", { x: x0 - 3, y: y0 - 3, width: barW + 6, height: Math.max(0.8, y1 - y0) + 6, rx: 2,
-        fill: "none", stroke: "#ff2d55", "stroke-width": 2.6 }, gEl);
-    }
-    // drop value inside the bar when there is room
-    if (h >= 15 && barW >= 24) {
-      const fill = Math.max(...g.steps.map((s) => s.cost)) > 1.1 ? "#fff" : "#1d1d1f";
-      el("text", { x: cx, y: top + h / 2 + 3.5, "text-anchor": "middle", "font-size": 10, fill,
-        style: "font-variant-numeric: tabular-nums" }, gEl).textContent = g.cost.toFixed(2);
-    }
-    // label under the bar: bond type (merged count), and distance for non-covalent jumps
-    const lines = [];
-    if (g.merged) lines.push(slot >= 40 ? `${g.steps.length} × cov` : `${g.steps.length}×`);
-    else lines.push(slot >= 70 ? LADDER_BOND[g.code] : slot >= 34 ? LADDER_SHORT[g.code] : g.code === "c" ? "" : g.code === "h" ? "H" : "TS");
-    if (!g.merged && g.code !== "c" && g.steps[0].dist != null && slot >= 30) lines.push(`${g.steps[0].dist.toFixed(1)} Å`);
-    const below = Y(-g.after) + 12;
-    lines.forEach((txt, i) => {
-      if (!txt) return;
-      el("text", { x: cx, y: below + 11 * i, "text-anchor": "middle", "font-size": 9.5,
-        fill: g.code === "c" ? "#8c887f" : "#1d1d1f", "font-weight": g.code === "c" ? 400 : 600 }, gEl).textContent = txt;
-    });
-    // hit areas, one per step
-    g.steps.forEach((s, i) => {
-      const y0 = Y(-s.before), y1 = Y(-s.after);
-      const pad = g.merged ? 0 : 6;
-      const hit = el("rect", { x: X(j), y: (i === 0 ? y0 - pad : y0), width: slot,
-        height: Math.max(4, y1 - y0) + (i === 0 ? pad : 0) + (i === g.steps.length - 1 ? pad : 0),
-        fill: "transparent" }, gEl);
-      hit.style.cursor = "pointer";
-      const header = g.merged ? `${g.steps.length} covalent steps in ${ladderResLabel(resKeyOf(s.a))}, ` +
-        `together ${g.cost.toFixed(3)} (${(100 * g.cost / fs.total).toFixed(1)}%); step ${i + 1} of ${g.steps.length}:` : "";
-      hit.addEventListener("mousemove", (evt) => showTip(evt, ladderStepTip(s, fs, header)));
-      hit.addEventListener("mouseleave", hideTip);
-      hit.addEventListener("click", () => {
-        const key = `${s.a}>${s.b}`;
-        S.highlightEdge = S.highlightEdge === key ? null : key;
-        hideTip();
-        renderGraph(); renderLadder(); update3D();
-      });
-    });
-  });
-
-  // --- bottleneck callout
-  {
-    const j = segs.findIndex((g) => g.steps.includes(weakest));
-    const cx = X(j + 0.5), y = Y(-weakest.before) - 6;
-    const txt = `bottleneck ${(100 * weakest.share).toFixed(0)}%`;
-    // start at the bar's left edge: the space to its right at this level is
-    // free because the staircase only goes down
-    const tw = txt.length * 5.8;
-    const tx = Math.min(W - m.r - tw, cx - barW / 2);
-    el("text", { x: tx, y, "text-anchor": "start", "font-size": 10.5, "font-weight": 600, fill: "#1d1d1f" }, svg).textContent = txt;
-  }
-
-  // --- end value
-  {
-    const x = W - m.r + 12, y = Y(end);
-    const g = el("g", {}, svg);
-    el("text", { x, y: y - 16, "font-size": 10.5, fill: "#6b6b70" }, g).textContent = "acceptor: log₁₀ T_DA";
-    el("text", { x, y: y + 2, "font-size": 15, "font-weight": 700, fill: "#1d1d1f" }, g).textContent = fmtLog(logT);
-    el("text", { x, y: y + 17, "font-size": 10.5, fill: "#6b6b70" }, g).textContent = `T_DA = ${fmtSci(row[2])}`;
-    if (Math.abs(end - logT) > 5e-3) {
-      el("text", { x, y: y + 31, "font-size": 10.5, fill: "#c0392b" }, g).textContent = `Σ steps ${fmtLog(end)} (mismatch)`;
-    }
-  }
-
-  // --- summary
-  const by = { c: [0, 0], h: [0, 0], t: [0, 0] };
-  for (const s of fs.steps) { by[s.code][0] += s.cost; by[s.code][1] += 1; }
-  const parts = ["c", "h", "t"].filter((c) => by[c][1]).map((c) =>
-    `<span class="lk">${LADDER_BOND[c]}</span> ${by[c][0].toFixed(2)} (${(100 * by[c][0] / fs.total).toFixed(0)}%, ` +
-    `${by[c][1]} step${by[c][1] === 1 ? "" : "s"})`);
-  const w = weakest;
-  summary.innerHTML =
-    `<div><b>Frame ${S.selected}</b> · ${fs.steps.length} steps · −log₁₀ T_DA = ${fs.total.toFixed(3)} = ${parts.join(" + ")}</div>` +
-    `<div><b>Bottleneck</b> (largest single drop): ${atomLabel(w.a)} → ${atomLabel(w.b)} · ${LADDER_BOND[w.code]} · ` +
-    `${w.dist != null ? w.dist.toFixed(2) + " Å" : "–"} · ε = ${fmtEps(w.eps)} · −log₁₀ ε = ${w.cost.toFixed(3)}, ` +
-    `${(100 * w.share).toFixed(1)}% of −log₁₀ T_DA</div>`;
-
-  // --- legend
-  const add = (html) => { const s = document.createElement("span"); s.innerHTML = html; legend.appendChild(s); };
-  for (const c of ["c", "h", "t"]) {
-    add(`<svg width="16" height="14"><rect x="2" y="1" width="12" height="12" fill="${costColour(c === "c" ? 0.22 : c === "h" ? 0.5 : 1.5)}" ` +
-      `stroke="#1d1d1f" stroke-width="1.1" stroke-dasharray="${DASH[c]}"/></svg> ${LADDER_BOND[c]} (${{ c: "cov", h: "H", t: "TS" }[c]})`);
-  }
-  const stops = [0, 0.25, 0.5, 0.75, 1].map((t) => `<stop offset="${t}" stop-color="${costColour(2 * t)}"/>`).join("");
-  add(`<svg width="90" height="14"><defs><linearGradient id="ladder-grad">${stops}</linearGradient></defs>` +
-    `<rect x="1" y="2" width="88" height="10" fill="url(#ladder-grad)" stroke="#cfccc5"/></svg> ` +
-    `step cost −log₁₀ ε, 0 → ≥ 2 (ε 1 → ≤ 0.01)`);
-  add(`bar height and number = drop in log₁₀; “n × cov” = n covalent bonds inside one residue, stacked`);
-  add(`thick outline = bottleneck · <span style="color:#ff2d55">pink</span> = highlighted jump (click a bar)`);
-}
-
-// ------------------------------------------------------------------ coupling plot
+// ------------------------------------------------------------------ coupling over time
 
 function renderCoupling() {
   const svg = $("coupling");
   svg.innerHTML = "";
-  const st = S.state;
-  const rows = st.frames.filter((r) => r[2] && r[1] != null);
-  const W = svg.clientWidth || 600, H = 240, m = { l: 52, r: 10, t: 10, b: 28 };
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  if (!rows.length) return;
+  const st = S.state, s = st.stats || {};
+  const rows = okFrames().filter((r) => r[1] != null).sort((a, b) => a[1] - b[1]);
+  if (!rows.length) { emptyPlot(svg, "No coupling computed yet."); return; }
+  const [W, H] = svgSize(svg, 260);
+  const m = { l: 52, r: 12, t: 12, b: 40 };
   const t0 = st.run.t0_ps ?? 0, t1 = st.run.t0_ps != null ? st.run.t0_ps + (st.run.n_frames - 1) * st.run.dt_ps : 1;
   const ys = rows.map((r) => Math.log10(r[2]));
   const y0 = Math.floor(Math.min(...ys) * 2) / 2, y1 = Math.ceil(Math.max(...ys) * 2) / 2;
   const X = (t) => m.l + (t - t0) / ((t1 - t0) || 1) * (W - m.l - m.r);
   const Y = (v) => H - m.b - (v - y0) / ((y1 - y0) || 1) * (H - m.t - m.b);
   const ax = el("g", { class: "axis" }, svg);
-  for (let v = y0; v <= y1 + 1e-9; v += 0.5) {
+  const ystep = niceStep(y1 - y0, 5);
+  for (let v = Math.ceil(y0 / ystep) * ystep; v <= y1 + 1e-9; v += ystep) {
     el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
-    el("text", { x: m.l - 5, y: Y(v) + 3, "text-anchor": "end" }, ax).textContent = v.toFixed(1);
+    txt(ax, m.l - 5, Y(v) + 3, num(v, stepDecimals(ystep)), { "text-anchor": "end" });
   }
-  const ticks = 8;
-  for (let i = 0; i <= ticks; i++) {
-    const t = t0 + i * (t1 - t0) / ticks;
-    el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, ax).textContent = (t / 1000).toFixed(0);
+  const tstep = niceStep((t1 - t0) / 1000, Math.max(3, Math.floor(W / 80))) * 1000;
+  for (let t = Math.ceil(t0 / tstep) * tstep; t <= t1 + 1e-6; t += tstep) {
+    txt(ax, X(t), H - m.b + 15, (t / 1000).toFixed(stepDecimals(tstep / 1000)), { "text-anchor": "middle" });
   }
-  el("text", { x: W - m.r, y: H - 1, "text-anchor": "end" }, ax).textContent = "time (ns)";
-  el("text", { x: 11, y: (H - m.b + m.t) / 2, transform: `rotate(-90 11 ${(H - m.b + m.t) / 2})`, "text-anchor": "middle" }, ax).textContent = "log₁₀ T_DA";
+  txt(ax, (m.l + W - m.r) / 2, H - m.b + 32, "time (ns)", { "text-anchor": "middle" });
+  yTitle(ax, H, m, "log₁₀ T_DA");
   if (S.window) el("rect", { x: X(S.window[0]), y: m.t, width: Math.max(1, X(S.window[1]) - X(S.window[0])), height: H - m.t - m.b, fill: "rgba(180,82,12,0.12)" }, svg);
+
+  // geometric mean and its interval
+  const ci95 = s.ci95 && s.ci95.mean_log10_T;
+  if (ci95) el("rect", { x: m.l, width: W - m.l - m.r, y: Y(ci95[1]), height: Math.max(1, Y(ci95[0]) - Y(ci95[1])), fill: "rgba(180,82,12,0.18)" }, svg);
+  if (s.mean_log10_T != null) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(s.mean_log10_T), y2: Y(s.mean_log10_T), stroke: "#b4520c", "stroke-width": 1.4, "stroke-dasharray": "5 3" }, svg);
+  }
+
   const g = el("g", {}, svg);
   for (const r of rows) {
     const faded = S.routeFilter != null && r[4] !== S.routeFilter;
-    el("circle", { cx: X(r[1]), cy: Y(Math.log10(r[2])), r: r[0] === S.selected ? 5 : 2.6,
-      fill: faded ? "#d8d5cf" : routeColour(r[4]), "fill-opacity": faded ? 0.6 : 0.85,
-      stroke: r[0] === S.selected ? "#111" : "none", "stroke-width": 1.5 }, g);
+    const sel = r[0] === S.selected;
+    el("circle", { cx: X(r[1]), cy: Y(Math.log10(r[2])), r: sel ? 5 : 2.2,
+      fill: faded ? "#d8d5cf" : routeColour(r[4]), "fill-opacity": sel ? 1 : faded ? 0.35 : 0.42,
+      stroke: sel ? "#111" : "none", "stroke-width": 1.5 }, g);
   }
-  // brushing and clicking
+
+  // running mean of log10 T_DA over block_ns, centred
+  const half = (s.block_ns || 5) * 500;
+  const pre = [0];
+  for (const y of ys) pre.push(pre[pre.length - 1] + y);
+  let lo = 0, hi = 0, d = "";
+  rows.forEach((r, i) => {
+    while (rows[lo][1] < r[1] - half) lo++;
+    while (hi < rows.length && rows[hi][1] <= r[1] + half) hi++;
+    const v = (pre[hi] - pre[lo]) / (hi - lo);
+    d += `${i ? "L" : "M"}${X(r[1]).toFixed(1)},${Y(v).toFixed(1)}`;
+  });
+  el("path", { d, fill: "none", stroke: "#fff", "stroke-width": 4, "stroke-opacity": 0.8 }, svg);
+  el("path", { d, fill: "none", stroke: "#1d1d1f", "stroke-width": 1.8 }, svg);
+  if (s.mean_log10_T != null) {
+    txt(svg, W - m.r - 4, Y(s.mean_log10_T) - 6, `geometric mean ${num(s.mean_log10_T)}`, { "text-anchor": "end", "font-size": 11, fill: "#b4520c", class: "lbl" });
+  }
+  $("coupling-hint").textContent = `Faint dots are frames (route colours); the black line is the running mean of log₁₀ T_DA over ${s.block_ns || 5} ns; ` +
+    `the dashed line is the geometric mean${ci95 ? " with its 95% interval (band)" : ""}. Click a dot to select the frame; drag to restrict all views to a time window; double-click to clear.`;
+
   let start = null, rect = null;
-  svg.onmousedown = (evt) => {
-    const bb = svg.getBoundingClientRect();
-    start = (evt.clientX - bb.left) * W / bb.width;
+  const toX = (evt) => { const bb = svg.getBoundingClientRect(); return (evt.clientX - bb.left) * W / bb.width; };
+  const inv = (px) => t0 + (px - m.l) / (W - m.l - m.r) * (t1 - t0);
+  svg.onpointerdown = (evt) => {
+    start = toX(evt);
     rect = el("rect", { x: start, y: m.t, width: 0, height: H - m.t - m.b, fill: "rgba(180,82,12,0.18)" }, svg);
   };
-  svg.onmousemove = (evt) => {
-    if (start == null) return;
-    const bb = svg.getBoundingClientRect(), x = (evt.clientX - bb.left) * W / bb.width;
+  svg.onpointermove = (evt) => {
+    if (start == null) {
+      const t = inv(toX(evt));
+      let best = null;
+      for (const r of rows) if (!best || Math.abs(r[1] - t) < Math.abs(best[1] - t)) best = r;
+      if (best) showTip(evt, `frame ${best[0]} · ${(best[1] / 1000).toFixed(2)} ns<br>log₁₀ T_DA ${num(Math.log10(best[2]))} · route ${routeName(best[4])}`);
+      return;
+    }
+    const x = toX(evt);
     rect.setAttribute("x", Math.min(start, x)); rect.setAttribute("width", Math.abs(x - start));
   };
-  svg.onmouseup = (evt) => {
+  svg.onpointerleave = hideTip;
+  svg.onpointerup = (evt) => {
     if (start == null) return;
-    const bb = svg.getBoundingClientRect(), x = (evt.clientX - bb.left) * W / bb.width;
-    const inv = (px) => t0 + (px - m.l) / (W - m.l - m.r) * (t1 - t0);
+    const x = toX(evt);
     if (Math.abs(x - start) < 4) {
       const t = inv(x);
       let best = null;
       for (const r of rows) if (!best || Math.abs(r[1] - t) < Math.abs(best[1] - t)) best = r;
+      start = null;
       if (best) select(best[0]);
     } else {
       S.window = [inv(Math.min(start, x)), inv(Math.max(start, x))];
+      start = null;
       renderAll();
     }
-    start = null;
   };
   svg.ondblclick = () => { S.window = null; renderAll(); };
 }
 
 // ------------------------------------------------------------------ routes
 
-function renderRoutes() {
-  const st = S.state, box = $("routes");
-  const rows = (() => {
-    let r = okFrames();
-    if (S.window) r = r.filter((x) => x[1] >= S.window[0] && x[1] <= S.window[1]);
-    return r;
-  })();
-  const counts = new Map(), logs = new Map();
-  for (const r of rows) {
-    counts.set(r[4], (counts.get(r[4]) || 0) + 1);
-    if (!logs.has(r[4])) logs.set(r[4], []);
-    logs.get(r[4]).push(Math.log10(r[2]));
+function routeTable(list, total, opts = {}) {
+  let html = `<table class="t"><tr><th>#</th><th>route${S.window ? " (in the time window)" : ""}</th><th class="num">frames</th><th>share</th><th class="num" title="mean log10 T_DA of the route's frames">mean log₁₀ T_DA</th></tr>`;
+  const maxShare = Math.max(...list.map((x) => x.n), 1) / (total || 1);
+  for (const { r, n, mean: mlog } of list) {
+    const share = n / (total || 1);
+    html += `<tr class="route ${S.routeFilter === r.id ? "on" : ""}" data-id="${r.id}">` +
+      `<td class="num"><span class="sw" style="background:${routeColour(r.id)}"></span> ${S.rank.get(r.id) + 1}</td>` +
+      `<td>${esc(r.label)}</td><td class="num">${n}</td>` +
+      `<td style="white-space:nowrap"><span class="share" style="width:${Math.round(60 * share / maxShare)}px;background:${routeColour(r.id)}"></span>${pct(share, 1)}</td>` +
+      `<td class="num">${num(mlog)}</td></tr>`;
   }
-  const routes = [...st.routes].sort((a, b) => (counts.get(b.id) || 0) - (counts.get(a.id) || 0));
-  let html = `<table><tr><th></th><th>route${S.window ? " (in time window)" : ""}</th><th class="num">frames</th><th class="num">%</th><th class="num">mean log₁₀ T_DA</th></tr>`;
-  for (const r of routes) {
-    const n = counts.get(r.id) || 0;
-    if (!n && S.window) continue;
-    const l = logs.get(r.id) || [];
-    const mean = l.length ? (l.reduce((a, b) => a + b, 0) / l.length).toFixed(2) : "–";
-    html += `<tr class="route ${S.routeFilter === r.id ? "on" : ""}" data-id="${r.id}"><td><span class="sw" style="background:${routeColour(r.id)}"></span></td>` +
-      `<td>${r.label}</td><td class="num">${n}</td><td class="num">${(100 * n / (rows.length || 1)).toFixed(1)}</td><td class="num">${mean}</td></tr>`;
-  }
-  box.innerHTML = html + "</table>";
+  return html + "</table>";
+}
+function wireRouteRows(box) {
   box.querySelectorAll("tr.route").forEach((tr) => tr.addEventListener("click", () => {
     const id = Number(tr.dataset.id);
     S.routeFilter = S.routeFilter === id ? null : id;
     renderAll();
   }));
-  renderRouteRaster(routes.slice(0, 8));
 }
 
-function renderRouteRaster(routes) {
+function renderTopRoutes() {
+  const { list, total } = routeRows();
+  const top = list.slice(0, N_TOP_ROUTES), rest = list.slice(N_TOP_ROUTES);
+  const box = $("top-routes");
+  if (!list.length) { box.innerHTML = "<p class='hint'>No path computed yet.</p>"; return; }
+  let html = `<div class="scroll">${routeTable(top, total)}</div>`;
+  if (rest.length) {
+    const n = rest.reduce((a, x) => a + x.n, 0);
+    html += `<div class="more">${rest.length} other routes, ${pct(n / (total || 1), 1)} of frames. <a id="all-routes">Show all routes</a></div>`;
+  }
+  if (S.routeFilter != null) html += `<div class="more">Views restricted to route ${routeName(S.routeFilter)}. <a id="clear-route">Show all frames</a></div>`;
+  box.innerHTML = html;
+  wireRouteRows(box);
+  const a = $("all-routes"); if (a) a.onclick = () => setTab("routes");
+  const c = $("clear-route"); if (c) c.onclick = () => { S.routeFilter = null; renderAll(); };
+}
+
+function renderRoutes() {
+  const { list, total } = routeRows();
+  const q = S.routeSearch.trim().toLowerCase();
+  const shown = q ? list.filter((x) => x.r.label.toLowerCase().includes(q) || `#${S.rank.get(x.r.id) + 1}` === q) : list;
+  const box = $("routes");
+  const page = shown.slice(0, S.routesShown), more = shown.length - page.length;
+  box.innerHTML = (q ? `<p class="hint">${shown.length} of ${list.length} routes contain “${esc(S.routeSearch)}”, ${pct(shown.reduce((a, x) => a + x.n, 0) / (total || 1), 1)} of frames.</p>` : "") +
+    routeTable(page, total) +
+    (more ? `<div class="more">${more} more route(s), ${pct(shown.slice(S.routesShown).reduce((a, x) => a + x.n, 0) / (total || 1), 1)} of frames. <a id="more-routes">Show ${Math.min(more, 100)} more</a></div>` : "");
+  wireRouteRows(box);
+  const a = $("more-routes");
+  if (a) a.onclick = () => { S.routesShown += 100; renderRoutes(); };
+  renderRouteRaster();
+}
+
+function renderRouteRaster() {
   const canvas = $("route-raster"), st = S.state;
+  const top = S.routesRanked.slice(0, ROUTE_COLOURS.length);
+  const hasOther = S.routesRanked.length > top.length;
   const dpr = window.devicePixelRatio || 1;
-  const rowH = 9, H = routes.length * rowH + 4, W = canvas.clientWidth;
+  const rowH = 11, nRows = top.length + (hasOther ? 1 : 0), labelW = 52;
+  const H = nRows * rowH + 4, W = canvas.clientWidth;
   canvas.style.height = H + "px";
   canvas.width = W * dpr; canvas.height = H * dpr;
   const ctx = canvas.getContext("2d");
   ctx.scale(dpr, dpr);
-  const n = st.run.n_frames, cw = W / n;
-  routes.forEach((r, i) => {
+  const n = st.run.n_frames, cw = (W - labelW) / n;
+  ctx.font = "10px system-ui"; ctx.textBaseline = "middle";
+  for (let i = 0; i < nRows; i++) {
     ctx.fillStyle = "#f1efea";
-    ctx.fillRect(0, i * rowH + 1, W, rowH - 2);
-  });
-  const idx = new Map(routes.map((r, i) => [r.id, i]));
+    ctx.fillRect(labelW, i * rowH + 1, W - labelW, rowH - 2);
+    ctx.fillStyle = "#6b6b70";
+    ctx.fillText(i < top.length ? `#${i + 1}` : "others", 2, i * rowH + rowH / 2 + 1);
+  }
+  const idx = new Map(top.map((r, i) => [r.id, i]));
   for (const row of okFrames()) {
-    const i = idx.get(row[4]);
+    const i = idx.has(row[4]) ? idx.get(row[4]) : (hasOther ? top.length : null);
     if (i == null) continue;
     ctx.fillStyle = routeColour(row[4]);
-    ctx.fillRect(row[0] * cw, i * rowH + 1, Math.max(cw, 1), rowH - 2);
+    ctx.fillRect(labelW + row[0] * cw, i * rowH + 1, Math.max(cw, 1), rowH - 2);
   }
-  canvas.title = "Route against time: one row per route (most frequent first), one column per frame.";
+  $("raster-caption").textContent = `When each route is used: one row per route (the ${top.length} most frequent, then all others together), one column per frame, time running left to right.`;
 }
 
 // ------------------------------------------------------------------ 3D
 
 const V = { stage: null, comp: null, pathShape: null, ghostShape: null, driverShape: null,
-  sceneLoaded: false, keyIndex: null, residues: null, frameShown: null, busy: false };
+  started: false, sceneLoaded: false, keyIndex: null, residues: null, frameShown: null, busy: false };
 
 async function init3D() {
+  if (V.started) return;
   const msg = $("viewer-msg");
   if (typeof NGL === "undefined") { msg.textContent = "3D viewer could not load."; return; }
   if (!S.state.has_coords) {
     msg.innerHTML = "No coordinates stored for this run.<br>New runs keep them automatically; for an older run use<br><code>ariadne coords RUNDIR</code>.";
     return;
   }
+  V.started = true;
   const scene = await fetchScene();
-  if (!scene) { msg.textContent = "No coordinates stored for this run yet."; return; }
+  if (!scene) { msg.textContent = "No coordinates stored for this run yet."; V.started = false; return; }
   S.scene = scene;
   V.keyIndex = new Map(scene.keys.map((k, i) => [k, i]));
   V.residues = new Map();
@@ -1341,6 +990,7 @@ function indexSel(ids) { return ids.length ? "@" + ids.join(",") : "none"; }
 
 async function update3D(recentre = false) {
   if (!V.sceneLoaded || S.selected == null || V.busy) return;
+  if (S.tab !== "explorer") { V.frameShown = null; return; }
   V.busy = true;
   try {
     let frame = S.selected;
@@ -1373,10 +1023,11 @@ async function update3D(recentre = false) {
       if (near.has(rk)) ctxIdx.push(...ids);
       if (pathRes.has(rk)) resIdx.push(...ids);
     }
+    const resSet = new Set(resIdx);
     V.comp.removeAllRepresentations();
     V.comp.addRepresentation("cartoon", { sele: indexSel(ctxIdx), color: "#b9b6ae", opacity: 0.55, side: "front" });
     V.comp.addRepresentation("licorice", { sele: indexSel(resIdx), colorScheme: "element", radius: 0.12, opacity: 0.9 });
-    V.comp.addRepresentation("line", { sele: indexSel(ctxIdx.filter((i) => !resIdx.includes(i))), colorValue: "#cfccc5", opacity: 0.35 });
+    V.comp.addRepresentation("line", { sele: indexSel(ctxIdx.filter((i) => !resSet.has(i))), colorValue: "#cfccc5", opacity: 0.35 });
     drawPathShape(coords, frame, pathIdx);
     await drawGhost();
     drawDriverShape(coords);
@@ -1385,7 +1036,7 @@ async function update3D(recentre = false) {
     V.frameShown = S.selected;
   } finally {
     V.busy = false;
-    if (V.frameShown !== S.selected) setTimeout(() => update3D(), 0);
+    if (V.frameShown !== S.selected && S.tab === "explorer") setTimeout(() => update3D(), 0);
   }
 }
 
@@ -1408,10 +1059,9 @@ function drawPathShape(coords, frame, pathIdx) {
     const key = `${p[0][k - 1]}>${p[0][k]}`;
     const hl = S.highlightEdge === key;
     shape.addCylinder(pt(a), pt(b), hexToRgb(hl ? "#ff2d55" : col[p[1][k]]), hl ? radius * 1.8 : radius,
-      `${atomLabel(p[0][k - 1])} → ${atomLabel(p[0][k])} (${BOND_NAME[p[1][k]]})`);
+      `${atomLabel(p[0][k - 1])} → ${atomLabel(p[0][k])} (${TYPE_NAME[p[1][k]]})`);
   }
   for (const i of pathIdx) if (i != null) shape.addSphere(pt(i), [0.25, 0.25, 0.25], radius * 1.25, S.scene.keys[i]);
-  // a highlighted jump that this frame does not use: draw it dashed
   if (S.highlightEdge && !p[0].some((_, k) => k && `${p[0][k - 1]}>${p[0][k]}` === S.highlightEdge)) {
     const [ea, eb] = S.highlightEdge.split(">").map(Number);
     const ia = V.keyIndex.get(S.state.atoms[ea][0]), ib = V.keyIndex.get(S.state.atoms[eb][0]);
@@ -1456,7 +1106,7 @@ async function drawGhost() {
 
 function drawDriverShape(coords) {
   if (V.driverShape) { V.stage.removeComponent(V.driverShape); V.driverShape = null; }
-  if (!S.driver || !S.geometry) return;
+  if (!S.driver || !S.geometry || !S.geometry.measures) return;
   const m = S.geometry.measures.find((x) => x.id === S.driver);
   if (!m) return;
   let ka = m.a, kb = m.b;
@@ -1508,11 +1158,12 @@ async function vmdGoto(force) {
   $("vmdmsg").textContent = res.ok ? `VMD: showing frame ${S.selected} (${res.frames_loaded} frames loaded)` : `VMD: ${res.error || res.reason || res.reply}`;
 }
 
-// ------------------------------------------------------------------ drivers
+// ------------------------------------------------------------------ route switch drivers
 
 async function refreshGeometry() {
   if (!S.state.has_coords) {
     $("drivers-note").textContent = "Needs stored coordinates (new runs keep them; for older runs: ariadne coords RUNDIR).";
+    renderPane();
     return;
   }
   if (S.geometryVersion === S.state.version && S.geometry && S.geometry.status === "ok") return;
@@ -1525,41 +1176,57 @@ async function refreshGeometry() {
   if (g.status === "no_coords") return;
   S.geometry = g;
   if (g.status === "ok") S.geometryVersion = S.state.version;
-  renderDrivers();
+  renderSummary();
+  renderFrameInfo();
+  renderPane();
+}
+
+function comparisonName(c, nOk) {
+  const versus = c.versus == null ? "all other frames" : `route ${routeName(c.versus)}`;
+  return `Route ${routeName(c.route)} (${pct(c.n_route / nOk, 1)}) vs ${versus}`;
+}
+
+function ruleText(e) {
+  return `${e.direction} than ${num(e.threshold)} Å`;
 }
 
 function renderDrivers() {
   const g = S.geometry;
   if (!g || !g.comparisons) return;
-  $("drivers-note").textContent = `${g.frames.length} frames with coordinates. ${g.note}`;
   const sel = $("comparison");
   const prev = sel.value;
-  sel.innerHTML = g.comparisons.map((c, i) => `<option value="${i}">${c.label} (${c.n_route} vs ${c.n_other})</option>`).join("");
+  const nOk = g.frames.length || 1;
+  sel.innerHTML = g.comparisons.map((c, i) => `<option value="${i}">${esc(comparisonName(c, nOk))}</option>`).join("");
   if (!g.comparisons.length) {
+    $("drivers-note").textContent = `${g.frames.length} frames with coordinates.`;
     $("drivers-table").innerHTML = "<p class='hint'>Not enough frames on more than one route yet.</p>";
+    $("driver-plot").innerHTML = ""; $("driver-caption").textContent = "";
     return;
   }
   sel.value = prev && Number(prev) < g.comparisons.length ? prev : String(S.comparison < g.comparisons.length ? S.comparison : 0);
   S.comparison = Number(sel.value);
-  sel.onchange = () => { S.comparison = Number(sel.value); renderDrivers(); };
+  sel.onchange = () => { S.comparison = Number(sel.value); S.driver = null; renderDrivers(); };
   const comp = g.comparisons[S.comparison];
+  const route = S.routeById.get(comp.route), versus = comp.versus == null ? null : S.routeById.get(comp.versus);
+  $("drivers-note").innerHTML = `Distances that differ most between the frames of route ${routeName(comp.route)} (${comp.n_route} frames: ${esc(route ? route.label : "")}) ` +
+    `and ${versus ? `route ${routeName(comp.versus)} (${comp.n_other} frames: ${esc(versus.label)})` : `the other ${comp.n_other} frames`}. ` +
+    `Separation is the AUC: 0.5 = no difference, 1 = the distance alone tells the two groups apart. ${esc(g.note || "")}`;
   const byId = new Map(g.measures.map((m) => [m.id, m]));
-  let html = "<table><tr><th>distance</th><th>separation (AUC)</th><th>route</th><th>other</th><th>rule</th></tr>";
+  let html = "<table class='t'><tr><th>distance</th><th>separation</th><th class='num'>median, route</th><th class='num'>median, other</th><th>the route is taken when the distance is …</th></tr>";
   for (const e of comp.ranking) {
     const m = byId.get(e.id);
-    const rule = `${e.direction === "shorter" ? "<" : ">"} ${e.threshold.toFixed(2)} Å`;
-    html += `<tr class="row ${S.driver === e.id ? "on" : ""}" data-id="${e.id}"><td>${m.label}${m.kind === "jump" ? ` <span class="hint">(${(m.bond_type || "").replace("_", "-")} jump)</span>` : ""}</td>` +
-      `<td><span class="aucbar" style="width:${Math.round((e.auc - 0.5) * 120)}px"></span>${e.auc.toFixed(2)}</td>` +
-      `<td class="num">${e.median_route.toFixed(2)} Å</td><td class="num">${e.median_other.toFixed(2)} Å</td>` +
-      `<td>${rule} <span class="hint">(${Math.round(100 * e.sensitivity)}% / ${Math.round(100 * e.specificity)}%)</span></td></tr>`;
+    html += `<tr class="route ${S.driver === e.id ? "on" : ""}" data-id="${esc(e.id)}"><td>${esc(m.label)}${m.kind === "jump" ? ` <span class="muted">(${TYPE_NAME[{ covalent: "c", hbond: "h", through_space: "t" }[m.bond_type]] || ""} jump)</span>` : ""}</td>` +
+      `<td style="white-space:nowrap"><span class="aucbar" style="width:${Math.round((e.auc - 0.5) * 120)}px"></span>${num(e.auc)}</td>` +
+      `<td class="num">${num(e.median_route)} Å</td><td class="num">${num(e.median_other)} Å</td>` +
+      `<td>${ruleText(e)}<br><span class="muted">true in ${pct(e.sensitivity)} of route frames, ${pct(1 - e.specificity)} of other frames</span></td></tr>`;
   }
   $("drivers-table").innerHTML = html + "</table>";
-  $("drivers-table").querySelectorAll("tr.row").forEach((tr) => tr.addEventListener("click", () => {
+  $("drivers-table").querySelectorAll("tr.route").forEach((tr) => tr.addEventListener("click", () => {
     S.driver = S.driver === tr.dataset.id ? null : tr.dataset.id;
     renderDrivers();
-    if (V.sceneLoaded) fetchCoords(S.selected).then((c) => { if (c) { drawDriverShape(c); } });
+    if (V.sceneLoaded) fetchCoords(S.selected).then((c) => { if (c) drawDriverShape(c); });
   }));
-  if (!S.driver && comp.ranking.length) S.driver = comp.ranking[0].id;
+  if (!S.driver || !comp.ranking.some((e) => e.id === S.driver)) S.driver = comp.ranking.length ? comp.ranking[0].id : null;
   renderDriverPlot(comp, byId.get(S.driver), comp.ranking.find((e) => e.id === S.driver));
 }
 
@@ -1568,40 +1235,536 @@ function renderDriverPlot(comp, m, entry) {
   svg.innerHTML = "";
   if (!m || !entry) return;
   const g = S.geometry, vals = g.values[m.id];
-  const W = svg.clientWidth || 500, H = 230, mg = { l: 50, r: 10, t: 10, b: 26 };
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const [W, H] = svgSize(svg, 240);
+  const mg = { l: 50, r: 10, t: 10, b: 40 };
   const v0 = Math.min(...vals), v1 = Math.max(...vals);
-  const n = S.state.run.n_frames;
+  const st = S.state, n = st.run.n_frames;
   const X = (f) => mg.l + f / Math.max(1, n - 1) * (W - mg.l - mg.r);
   const Y = (v) => H - mg.b - (v - v0) / ((v1 - v0) || 1) * (H - mg.t - mg.b);
   const ax = el("g", { class: "axis" }, svg);
-  for (let i = 0; i <= 4; i++) {
-    const v = v0 + i * (v1 - v0) / 4;
+  const ystep = niceStep(v1 - v0, 4);
+  for (let v = Math.ceil(v0 / ystep) * ystep; v <= v1 + 1e-9; v += ystep) {
     el("line", { x1: mg.l, x2: W - mg.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
-    el("text", { x: mg.l - 4, y: Y(v) + 3, "text-anchor": "end" }, ax).textContent = v.toFixed(1);
+    txt(ax, mg.l - 4, Y(v) + 3, num(v, stepDecimals(ystep)), { "text-anchor": "end" });
   }
-  el("text", { x: W - mg.r, y: H - 4, "text-anchor": "end" }, ax).textContent = "frame";
-  el("text", { x: 10, y: (H - mg.b + mg.t) / 2, transform: `rotate(-90 10 ${(H - mg.b + mg.t) / 2})`, "text-anchor": "middle" }, ax).textContent = "distance (Å)";
+  const timeAxis = st.run.t0_ps != null && st.run.dt_ps != null;
+  const target = Math.max(3, Math.min(8, Math.floor(W / 80)));
+  if (timeAxis) {
+    const t0 = frameTime(0) / 1000, t1 = frameTime(n - 1) / 1000, ts = niceStep(t1 - t0, target);
+    for (let t = Math.ceil(t0 / ts) * ts; t <= t1 + 1e-9; t += ts) {
+      txt(ax, X((t * 1000 - st.run.t0_ps) / st.run.dt_ps), H - mg.b + 15, t.toFixed(stepDecimals(ts)), { "text-anchor": "middle" });
+    }
+  } else {
+    const fs = niceStep(n - 1, target);
+    for (let f = 0; f <= n - 1; f += fs) txt(ax, X(f), H - mg.b + 15, String(f), { "text-anchor": "middle" });
+  }
+  txt(ax, (mg.l + W - mg.r) / 2, H - mg.b + 32, timeAxis ? "time (ns)" : "frame", { "text-anchor": "middle" });
+  yTitle(ax, H, mg, "distance (Å)");
   el("line", { x1: mg.l, x2: W - mg.r, y1: Y(entry.threshold), y2: Y(entry.threshold), stroke: "#b4520c", "stroke-dasharray": "4 3" }, svg);
   g.frames.forEach((f, k) => {
     const r = g.routes[k];
     const inRoute = r === comp.route, inOther = comp.versus == null ? !inRoute : r === comp.versus;
     if (!inRoute && !inOther) return;
-    el("circle", { cx: X(f), cy: Y(vals[k]), r: f === S.selected ? 4.5 : 2.3,
-      fill: inRoute ? routeColour(comp.route) : "#9a968e", "fill-opacity": inRoute ? 0.9 : 0.55,
-      stroke: f === S.selected ? "#111" : "none" }, svg);
+    el("circle", { cx: X(f), cy: Y(vals[k]), r: f === S.selected ? 4.5 : 2.2,
+      fill: inRoute ? (routeColour(comp.route) === OTHER ? "#1d1d1f" : routeColour(comp.route)) : "#9a968e",
+      "fill-opacity": inRoute ? 0.85 : 0.45, stroke: f === S.selected ? "#111" : "none" }, svg);
   });
-  $("driver-caption").innerHTML = `<b>${m.label}</b>: route frames (coloured) have a median of ${entry.median_route.toFixed(2)} Å, other frames (grey) ${entry.median_other.toFixed(2)} Å. ` +
-    `The path takes this route when the distance is ${entry.direction} than ${entry.threshold.toFixed(2)} Å in ${Math.round(100 * entry.sensitivity)}% of its frames ` +
-    `(and ${Math.round(100 * entry.specificity)}% of the other frames are on the other side). Shown as a blue dashed line in 3D.`;
+  $("driver-caption").innerHTML = `<b>${esc(m.label)}</b>: in route ${routeName(comp.route)} frames (coloured) the median is ${num(entry.median_route)} Å, in the other frames (grey) ${num(entry.median_other)} Å. ` +
+    `The dashed line at ${num(entry.threshold)} Å best separates them: the distance is ${entry.direction} than that in ${pct(entry.sensitivity)} of route frames ` +
+    `and in ${pct(1 - entry.specificity)} of the others. Shown as a blue dashed line in 3D.`;
 }
 
-// ------------------------------------------------------------------ selection
+// ------------------------------------------------------------------ bottlenecks
+
+function stepsStatus() {
+  const box = $("steps-note");
+  const g = S.geometry;
+  box.className = "note wide";
+  if (!S.state.has_coords) { box.textContent = "Step costs need stored coordinates (new runs keep them; for older runs: ariadne coords RUNDIR)."; return false; }
+  if (!g || !g.steps) { box.textContent = "Reading step distances from the stored coordinates…"; return false; }
+  if (g.steps.error) { box.textContent = `No step costs: ${g.steps.error}.`; return false; }
+  const n = Object.keys(g.steps.frames).length;
+  if (g.steps.failed.length) {
+    box.textContent = `${g.steps.failed.length} frame(s) are left out: their step costs, rebuilt from the stored coordinates, do not add up to the plugin's log₁₀ T_DA ` +
+      `within ${g.steps.tolerance} (first: frame ${g.steps.failed[0][0]}, ${g.steps.failed[0][1]}). The other ${n} frames agree.`;
+  } else {
+    box.className = "wide small muted";
+    box.textContent = `Step costs log₁₀ ε are rebuilt from the stored coordinates with the run's decay parameters; for all ${n} frames they add up to the plugin's log₁₀ T_DA ` +
+      `(largest difference ${g.steps.max_error.toExponential(1)}).`;
+  }
+  return n > 0;
+}
+
+function renderBottlenecks() {
+  const ok = stepsStatus();
+  if (!ok) {
+    for (const id of ["stair"]) emptyPlot($(id), "No step costs.");
+    for (const id of ["necks", "worst", "budget", "choke"]) $(id).innerHTML = "";
+    $("stair-note").textContent = "";
+    if (S.state.residues.length) renderChoke(); // needs paths only
+    return;
+  }
+  renderStair();
+  const rows = filteredFrames().filter((r) => stepsOf(r[0]));
+  renderWorst(rows);
+  renderBudget(rows);
+  renderChoke();
+}
+
+function renderStair() {
+  const svg = $("stair");
+  svg.innerHTML = "";
+  const p = S.selected != null ? S.state.paths[String(S.selected)] : null;
+  const sc = S.selected != null ? stepsOf(S.selected) : null;
+  if (!p || !sc) { emptyPlot(svg, "The selected frame has no step costs."); $("necks").innerHTML = ""; $("stair-note").textContent = ""; return; }
+  const [W, H] = svgSize(svg, 320);
+  const n = sc.c.length;
+  const narrow = W < 560;
+  const m = { l: 50, r: narrow ? 14 : 132, t: 14, b: 78 };
+  const cum = [0];
+  for (const c of sc.c) cum.push(cum[cum.length - 1] + c);
+  const yMin = Math.min(...cum);
+  const ystep = niceStep(-yMin, 5);
+  const y0 = Math.floor(yMin / ystep) * ystep;
+  const X = (k) => m.l + k / n * (W - m.l - m.r);
+  const Y = (v) => m.t + (0 - v) / (0 - y0) * (H - m.t - m.b);
+  const ax = el("g", { class: "axis" }, svg);
+
+  // residue bands
+  const resOf = p[0].map(resKeyOf);
+  let start = 0, band = 0, lastLabelX = -1e9;
+  const half = (X(1) - X(0)) / 2;
+  for (let k = 1; k <= resOf.length; k++) {
+    if (k < resOf.length && resOf[k] === resOf[start]) continue;
+    const xa = Math.max(m.l, X(start) - half), xb = Math.min(W - m.r, X(k - 1) + half);
+    if (band % 2 === 0) el("rect", { x: xa, y: m.t, width: Math.max(0, xb - xa), height: H - m.t - m.b, fill: "#f4f2ed" }, svg);
+    const cx = (xa + xb) / 2;
+    if (cx - lastLabelX >= 16) {   // 45° labels clear each other from about 15 px apart
+      txt(ax, cx, H - m.b + 14, resLabel(resOf[start]), { "text-anchor": "end", transform: `rotate(-45 ${cx} ${H - m.b + 14})` });
+      lastLabelX = cx;
+    }
+    band++; start = k;
+  }
+  for (let v = 0; v >= y0 - 1e-9; v -= ystep) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
+    txt(ax, m.l - 5, Y(v) + 3, num(v, stepDecimals(ystep)), { "text-anchor": "end" });
+  }
+  yTitle(ax, H, m, "log₁₀ T_DA so far");
+
+  // treads and risers
+  const worst = sc.c.map((c, i) => [c, i]).sort((a, b) => a[0] - b[0]).slice(0, 3).map((x) => x[1]);
+  for (let k = 1; k <= n; k++) {
+    el("line", { x1: X(k - 1), x2: X(k), y1: Y(cum[k - 1]), y2: Y(cum[k - 1]), stroke: "#9b978f", "stroke-width": 1.2 }, svg);
+    const code = p[1][k];
+    el("line", { x1: X(k), x2: X(k), y1: Y(cum[k - 1]), y2: Y(cum[k]), stroke: TYPE_COLOUR[code], "stroke-width": worst.includes(k - 1) ? 4 : 2.4, "stroke-linecap": "round" }, svg);
+    const hit = el("rect", { x: X(k - 1) + (X(k) - X(k - 1)) / 2, y: m.t, width: Math.max(2, X(k) - X(k - 1)), height: H - m.t - m.b, fill: "transparent" }, svg);
+    hit.addEventListener("mousemove", (evt) => showTip(evt,
+      `<b>step ${k}</b>: ${esc(atomLabel(p[0][k - 1]))} → ${esc(atomLabel(p[0][k]))}<br>${TYPE_NAME[code]}, ${num(sc.r[k - 1])} Å<br>` +
+      `log₁₀ ε ${num(sc.c[k - 1])} (ε = ${(10 ** sc.c[k - 1]).toPrecision(2)}) · running total ${num(cum[k])}`));
+    hit.addEventListener("mouseleave", hideTip);
+  }
+  worst.forEach((i, j) => {
+    const k = i + 1, cx = X(k) + 11, cy = Y((cum[k - 1] + cum[k]) / 2);
+    el("circle", { cx, cy, r: 8, fill: "#1d1d1f" }, svg);
+    txt(svg, cx, cy + 3.5, String(j + 1), { "text-anchor": "middle", "font-size": 10, "font-weight": 700, fill: "#fff" });
+  });
+  // narrow: the staircase descends to the right, so its top right corner is free
+  txt(svg, narrow ? W - m.r : X(n) + 8, narrow ? m.t + 10 : Y(cum[n]) + 4, `${narrow ? "end: " : ""}log₁₀ T_DA = ${num(cum[n])}`,
+    { "text-anchor": narrow ? "end" : "start", "font-size": 11, "font-weight": 600, class: "lbl" });
+  // legend
+  let lx = m.l;
+  for (const code of ["c", "h", "t"]) {
+    el("line", { x1: lx, x2: lx, y1: H - 12, y2: H - 2, stroke: TYPE_COLOUR[code], "stroke-width": 3 }, svg);
+    const t = txt(svg, lx + 6, H - 3, TYPE_NAME[code], { "font-size": 11, fill: "#555" });
+    lx += 16 + t.getComputedTextLength();
+  }
+
+  const total = cum[n];
+  $("necks").innerHTML = worst.map((i) => {
+    const k = i + 1, c = sc.c[i];
+    return `<li><b>${esc(atomLabel(p[0][k - 1]))} → ${esc(atomLabel(p[0][k]))}</b>: ${TYPE_NAME[p[1][k]]} step of ${num(sc.r[i])} Å, ` +
+      `log₁₀ ε = ${num(c)} (ε = ${(10 ** c).toPrecision(2)}), ${pct(c / total)} of this frame's decay</li>`;
+  }).join("");
+  const nc = [...p[1]].slice(1).filter((x) => x === "c").length;
+  const covCost = sc.c.filter((_, i) => p[1][i + 1] === "c").reduce((a, b) => a + b, 0);
+  $("stair-note").textContent = `Frame ${S.selected}: ${n} steps. Each covalent step costs log₁₀ ε_C = ${num(Math.log10(S.geometry.steps.params.epsc))}; ` +
+    `the ${nc} covalent steps together cost ${num(covCost)}, ${pct(covCost / total)} of the decay.`;
+}
+
+function renderWorst(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const p = S.state.paths[String(row[0])], sc = stepsOf(row[0]);
+    let w = 0;
+    for (let i = 1; i < sc.c.length; i++) if (sc.c[i] < sc.c[w]) w = i;
+    const a = p[0][w], b = p[0][w + 1], code = p[1][w + 1];
+    const key = `${resKeyOf(a)}|${resKeyOf(b)}|${code}`;
+    let gr = groups.get(key);
+    if (!gr) { gr = { a: resKeyOf(a), b: resKeyOf(b), code, n: 0, cost: 0, r: 0, atoms: new Map() }; groups.set(key, gr); }
+    gr.n++; gr.cost += sc.c[w]; gr.r += sc.r[w];
+    const ak = `${S.state.atoms[a][3]} → ${S.state.atoms[b][3]}`;
+    gr.atoms.set(ak, (gr.atoms.get(ak) || 0) + 1);
+  }
+  const list = [...groups.values()].sort((x, y) => y.n - x.n);
+  if (!list.length) { $("worst").innerHTML = "<p class='hint'>No frames shown.</p>"; return; }
+  let html = `<table class="t"><tr><th>weakest step</th><th>type</th><th class="num">frames</th><th class="num">mean log₁₀ ε</th><th class="num">mean R</th></tr>`;
+  for (const gr of list.slice(0, 10)) {
+    const atoms = [...gr.atoms.entries()].sort((x, y) => y[1] - x[1])[0][0];
+    const label = gr.a === gr.b ? `within ${resLabel(gr.a)}` : `${resLabel(gr.a)} → ${resLabel(gr.b)}`;
+    html += `<tr><td>${esc(label)}<br><span class="muted">mostly ${esc(atoms)}</span></td><td>${TYPE_NAME[gr.code]}</td>` +
+      `<td class="num">${pct(gr.n / rows.length)}</td><td class="num">${num(gr.cost / gr.n)}</td><td class="num">${num(gr.r / gr.n)} Å</td></tr>`;
+  }
+  html += "</table>";
+  if (list.length > 10) html += `<div class="more">${list.length - 10} other residue pairs, ${pct(list.slice(10).reduce((a, g) => a + g.n, 0) / rows.length)} of frames.</div>`;
+  html += `<div class="more">Over ${rows.length} frame(s)${filterText()}.</div>`;
+  $("worst").innerHTML = html;
+}
+
+function renderBudget(rows) {
+  const share = { c: 0, h: 0, t: 0 }, count = { c: 0, h: 0, t: 0 }, cost = { c: 0, h: 0, t: 0 };
+  let worst1 = 0, worst3 = 0;
+  for (const row of rows) {
+    const p = S.state.paths[String(row[0])], sc = stepsOf(row[0]);
+    const total = sc.c.reduce((a, b) => a + b, 0);
+    const per = { c: 0, h: 0, t: 0 };
+    sc.c.forEach((c, i) => { const code = p[1][i + 1]; per[code] += c; count[code]++; cost[code] += c; });
+    for (const k of ["c", "h", "t"]) share[k] += per[k] / total;
+    const sorted = [...sc.c].sort((a, b) => a - b);
+    worst1 += sorted[0] / total;
+    worst3 += sorted.slice(0, 3).reduce((a, b) => a + b, 0) / total;
+  }
+  const n = rows.length || 1;
+  let html = `<div class="stack">` + ["c", "h", "t"].map((k) =>
+    `<span style="width:${(100 * share[k] / n).toFixed(2)}%;background:${TYPE_COLOUR[k]}" title="${TYPE_NAME[k]}: ${pct(share[k] / n)}"></span>`).join("") + `</div>`;
+  html += `<table class="t"><tr><th>step type</th><th class="num">share of the decay</th><th class="num">steps per path</th><th class="num">mean log₁₀ ε per step</th></tr>`;
+  for (const k of ["c", "h", "t"]) {
+    html += `<tr><td><span class="sw" style="background:${TYPE_COLOUR[k]}"></span> ${TYPE_NAME[k]}</td><td class="num">${pct(share[k] / n)}</td>` +
+      `<td class="num">${(count[k] / n).toFixed(1)}</td><td class="num">${count[k] ? num(cost[k] / count[k]) : "–"}</td></tr>`;
+  }
+  html += "</table>";
+  html += `<p class="small">On average the weakest single step carries <b>${pct(worst1 / n)}</b> of a path's decay and the three weakest <b>${pct(worst3 / n)}</b>. ` +
+    `A path whose decay is spread over many steps has no single bottleneck to remove.</p>`;
+  html += `<div class="more">Over ${rows.length} frame(s)${filterText()}.</div>`;
+  $("budget").innerHTML = html;
+}
+
+function renderChoke() {
+  const rows = filteredFrames();
+  const counts = new Map();
+  let ends = new Set();
+  for (const row of rows) {
+    const ids = S.state.paths[String(row[0])][0];
+    const res = new Set(ids.map(resKeyOf));
+    ends.add(resKeyOf(ids[0])); ends.add(resKeyOf(ids[ids.length - 1]));
+    for (const r of res) counts.set(r, (counts.get(r) || 0) + 1);
+  }
+  const n = rows.length || 1;
+  const list = [...counts.entries()].filter(([k, c]) => !ends.has(k) && c / n >= CHOKE_SHOW).sort((a, b) => b[1] - a[1]);
+  const nChoke = list.filter(([, c]) => c / n >= CHOKE_BAND).length;
+  if (!list.length) { $("choke").innerHTML = `<p class="hint">No residue is on ${pct(CHOKE_SHOW)} or more of the paths shown.</p>`; return; }
+  let html = list.map(([k, c]) => `<div class="oc"><span>${esc(resLabel(k))}</span><span class="t"><span class="f" style="width:${(100 * c / n).toFixed(1)}%"></span></span><span class="v">${pct(c / n)}</span></div>`).join("");
+  html += `<div class="more">${nChoke} chokepoint residue(s) on ${pct(CHOKE_BAND)} or more of the paths; over ${rows.length} frame(s)${filterText()}.</div>`;
+  $("choke").innerHTML = html;
+}
+
+// ------------------------------------------------------------------ statistics
+
+function renderStatistics() {
+  const s = S.state.stats || {};
+  const box = $("stats-table");
+  if (!s.n) { box.innerHTML = "<p class='hint'>No coupling computed yet.</p>"; emptyPlot($("hist"), ""); emptyPlot($("sem"), ""); emptyPlot($("dist"), ""); return; }
+  const c = s.ci95 || {};
+  const rowsHtml = [
+    ["Frames with a path", `${s.n} of ${s.n_selected}`],
+    ["Geometric mean of T_DA", `${sci(s.geometric_mean_T)} · log₁₀ ${num(s.mean_log10_T, 3)}`, ci(c.mean_log10_T, 3)],
+    ["Median log₁₀ T_DA", num(s.median_log10_T, 3)],
+    ["⟨T_DA⟩", `${sci(s.mean_T)} · log₁₀ ${num(s.log10_mean_T, 3)}`, ci(c.log10_mean_T, 3)],
+    ["⟨T_DA²⟩", `${sci(s.mean_T2)} · log₁₀ ${num(s.log10_mean_T2, 3)}`, ci(c.log10_mean_T2, 3)],
+    ["Coherence ⟨T_DA⟩²/⟨T_DA²⟩", num(s.coherence, 3), ci(c.coherence, 3)],
+    ["Standard deviation of log₁₀ T_DA", `${num(s.sd_log10_T, 3)} dex`],
+    [`Share of ⟨T_DA²⟩ from the strongest ${pct(s.top_share)} of frames`, pct(s.share_T2_top, 1)],
+    ["Integrated autocorrelation time τ_int", s.tau_int_ns == null ? "–" : `${num(s.tau_int_ns, 3)} ns`],
+    ["Independent samples, Sokal (n / 2τ_int)", s.n_eff_sokal == null ? "–" : Math.round(s.n_eff_sokal)],
+    ["Independent samples, block averaging", s.n_eff_block == null ? "–" : `${Math.round(s.n_eff_block)} (blocks of ${num(s.block_for_n_eff_ns, 1)} ns)`],
+    ["Mean log₁₀ T_DA, first and second half", s.first_half_mean_log10_T == null ? "–" : `${num(s.first_half_mean_log10_T, 3)} and ${num(s.second_half_mean_log10_T, 3)}`],
+  ];
+  let html = `<table class="t"><tr><th></th><th>value</th><th>95% interval</th></tr>`;
+  for (const [k, v, i] of rowsHtml) html += `<tr><td>${k}</td><td>${v}</td><td>${i || ""}</td></tr>`;
+  html += "</table>";
+  html += s.ci95
+    ? `<p class="small muted">Intervals: circular moving-block bootstrap of the frames in time order, blocks of ${s.block_ns} ns (${s.block_frames} frames), ${s.n_boot} resamples, seed ${s.seed}, percentile intervals. ` +
+      `τ_int from Sokal's automatic window (c = ${s.sokal_c}). They describe sampling noise within this one trajectory, not differences between independent runs.</p>`
+    : `<p class="small note">${esc(s.series_note || "No intervals.")}</p>`;
+  const bw = blockWarning(s);
+  if (bw) html += `<p class="small note">${esc(bw)}</p>`;
+  if (s.first_half_mean_log10_T != null && c.mean_log10_T) {
+    const halfWidth = (c.mean_log10_T[1] - c.mean_log10_T[0]) / 2;
+    const drift = Math.abs(s.second_half_mean_log10_T - s.first_half_mean_log10_T);
+    html += `<p class="small ${drift > 2 * halfWidth ? "note" : "muted"}">The two halves differ by ${num(drift, 3)} in mean log₁₀ T_DA, ` +
+      `${drift > 2 * halfWidth ? "more than the width of the 95% interval: the run may still drift, so treat the intervals as too narrow." : "within the 95% interval."}</p>`;
+  }
+  box.innerHTML = html;
+  renderHist(s);
+  renderSem(s);
+  renderDist();
+}
+
+function renderHist(s) {
+  const svg = $("hist");
+  svg.innerHTML = "";
+  const ys = okFrames().map((r) => Math.log10(r[2]));
+  const [W, H] = svgSize(svg, 250);
+  const m = { l: 46, r: 22, t: 56, b: 40 };
+  const lo = Math.min(...ys), hi = Math.max(...ys);
+  const bw = niceStep(hi - lo, 30);
+  const b0 = Math.floor(lo / bw) * bw, nb = Math.max(1, Math.ceil((hi - b0) / bw + 1e-9));
+  const counts = new Array(nb).fill(0);
+  for (const y of ys) counts[Math.min(nb - 1, Math.floor((y - b0) / bw))]++;
+  const x0 = b0, x1 = Math.max(b0 + nb * bw, 0.5 * s.log10_mean_T2 + bw);
+  const X = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+  const cmax = Math.max(...counts);
+  const Y = (c) => H - m.b - c / cmax * (H - m.t - m.b);
+  const ax = el("g", { class: "axis" }, svg);
+  const xs = niceStep(x1 - x0, Math.max(3, Math.floor(W / 70)));
+  for (let v = Math.ceil(x0 / xs) * xs; v <= x1 + 1e-9; v += xs) txt(ax, X(v), H - m.b + 15, num(v, stepDecimals(xs)), { "text-anchor": "middle" });
+  txt(ax, (m.l + W - m.r) / 2, H - m.b + 32, "log₁₀ T_DA", { "text-anchor": "middle" });
+  const cs = niceStep(cmax, 4);
+  for (let c = 0; c <= cmax; c += cs) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(c), y2: Y(c), "stroke-opacity": 0.5 }, ax);
+    txt(ax, m.l - 5, Y(c) + 3, String(c), { "text-anchor": "end" });
+  }
+  yTitle(ax, H, m, "frames");
+  counts.forEach((c, i) => {
+    if (c) el("rect", { x: X(b0 + i * bw) + 0.5, width: Math.max(1, X(b0 + (i + 1) * bw) - X(b0 + i * bw) - 1), y: Y(c), height: H - m.b - Y(c), fill: "#b9b5ad" }, svg);
+  });
+  const marks = [
+    [s.mean_log10_T, "geometric mean", "#1d1d1f"],
+    [s.log10_mean_T, "⟨T_DA⟩", "#1f77b4"],
+    [0.5 * s.log10_mean_T2, "√⟨T_DA²⟩", "#b4520c"],
+  ];
+  marks.forEach(([v, label, colour], i) => {
+    el("line", { x1: X(v), x2: X(v), y1: m.t - 42 + 14 * i, y2: H - m.b, stroke: colour, "stroke-width": 1.6 }, svg);
+    const right = X(v) > W - 110;
+    txt(svg, X(v) + (right ? -4 : 4), m.t - 44 + 14 * i, `${label} ${num(v)}`, { "font-size": 11, fill: colour, "text-anchor": right ? "end" : "start", class: "lbl" });
+  });
+}
+
+function renderSem(s) {
+  const svg = $("sem");
+  if (!s.block_sem) { emptyPlot(svg, s.series_note || "Not available."); return; }
+  svg.innerHTML = "";
+  const [W, H] = svgSize(svg, 250);
+  const m = { l: 58, r: 14, t: 14, b: 40 };
+  const pts = s.block_sem;
+  const lx0 = Math.log10(pts[0][0]), lx1 = Math.log10(pts[pts.length - 1][0]);
+  const ymax = Math.max(...pts.map((p) => p[1])) * 1.15;
+  const X = (ns) => m.l + (Math.log10(ns) - lx0) / ((lx1 - lx0) || 1) * (W - m.l - m.r);
+  const Y = (v) => H - m.b - v / ymax * (H - m.t - m.b);
+  const ax = el("g", { class: "axis" }, svg);
+  const ys = niceStep(ymax, 4);
+  for (let v = 0; v <= ymax + 1e-12; v += ys) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
+    txt(ax, m.l - 5, Y(v) + 3, v.toFixed(stepDecimals(ys)), { "text-anchor": "end" });
+  }
+  let lastX = -1e9;
+  for (const [ns] of pts) {
+    if (X(ns) - lastX < 26) continue;
+    txt(ax, X(ns), H - m.b + 15, ns >= 1 ? String(ns) : ns.toFixed(1), { "text-anchor": "middle" });
+    lastX = X(ns);
+  }
+  txt(ax, (m.l + W - m.r) / 2, H - m.b + 32, "block length (ns, log scale)", { "text-anchor": "middle" });
+  yTitle(ax, H, m, "SEM of log₁₀ T_DA");
+  const bx = X(s.block_ns);
+  if (s.block_ns >= pts[0][0] && s.block_ns <= pts[pts.length - 1][0]) {
+    el("line", { x1: bx, x2: bx, y1: m.t, y2: H - m.b, stroke: "#b4520c", "stroke-dasharray": "4 3" }, svg);
+    txt(svg, bx - 4, m.t + 10, `bootstrap blocks, ${s.block_ns} ns`, { "font-size": 11, fill: "#b4520c", "text-anchor": "end", class: "lbl" });
+  }
+  el("path", { d: pts.map((p, i) => `${i ? "L" : "M"}${X(p[0])},${Y(p[1])}`).join(""), fill: "none", stroke: "#1d1d1f", "stroke-width": 1.6 }, svg);
+  for (const [ns, v] of pts) {
+    const c = el("circle", { cx: X(ns), cy: Y(v), r: 3.5, fill: "#1d1d1f" }, svg);
+    c.addEventListener("mousemove", (evt) => showTip(evt, `blocks of ${ns} ns: SEM ${v.toFixed(4)}`));
+    c.addEventListener("mouseleave", hideTip);
+  }
+}
+
+function renderDist() {
+  const svg = $("dist");
+  const g = S.geometry;
+  if (!g || !g.steps || !g.steps.frames || !Object.keys(g.steps.frames).length) {
+    emptyPlot(svg, S.state.has_coords ? "Measuring distances…" : "Needs stored coordinates.");
+    $("dist-caption").textContent = "";
+    return;
+  }
+  svg.innerHTML = "";
+  const byId = framesById();
+  const pts = Object.entries(g.steps.frames).map(([f, v]) => {
+    const row = byId.get(Number(f));
+    return row && row[2] ? [v.r_da, Math.log10(row[2]), row] : null;
+  }).filter(Boolean);
+  const [W, H] = svgSize(svg, 250);
+  const m = { l: 52, r: 14, t: 14, b: 40 };
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const xa = Math.min(...xs), xb = Math.max(...xs), ya = Math.min(...ys), yb = Math.max(...ys);
+  const padx = (xb - xa) * 0.05 || 0.5, pady = (yb - ya) * 0.05 || 0.5;
+  const x0 = xa - padx, x1 = xb + padx, y0 = ya - pady, y1 = yb + pady;
+  const X = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
+  const Y = (v) => H - m.b - (v - y0) / (y1 - y0) * (H - m.t - m.b);
+  const ax = el("g", { class: "axis" }, svg);
+  const xst = niceStep(x1 - x0, Math.max(3, Math.floor(W / 70)));
+  for (let v = Math.ceil(x0 / xst) * xst; v <= x1 + 1e-9; v += xst) txt(ax, X(v), H - m.b + 15, num(v, stepDecimals(xst)), { "text-anchor": "middle" });
+  txt(ax, (m.l + W - m.r) / 2, H - m.b + 32, "donor–acceptor distance (Å)", { "text-anchor": "middle" });
+  const yst = niceStep(y1 - y0, 5);
+  for (let v = Math.ceil(y0 / yst) * yst; v <= y1 + 1e-9; v += yst) {
+    el("line", { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), "stroke-opacity": 0.5 }, ax);
+    txt(ax, m.l - 5, Y(v) + 3, num(v, stepDecimals(yst)), { "text-anchor": "end" });
+  }
+  yTitle(ax, H, m, "log₁₀ T_DA");
+  for (const [x, y, row] of pts) {
+    el("circle", { cx: X(x), cy: Y(y), r: row[0] === S.selected ? 4.5 : 2.2, fill: routeColour(row[4]),
+      "fill-opacity": row[0] === S.selected ? 1 : 0.45, stroke: row[0] === S.selected ? "#111" : "none" }, svg);
+  }
+  // ordinary least squares, log10 T_DA on distance
+  const mx = mean(xs), my = mean(ys);
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < xs.length; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; syy += (ys[i] - my) ** 2; }
+  if (sxx > 0 && syy > 0 && pts.length > 2) {
+    const slope = sxy / sxx, icpt = my - slope * mx, r = sxy / Math.sqrt(sxx * syy);
+    el("line", { x1: X(x0), x2: X(x1), y1: Y(icpt + slope * x0), y2: Y(icpt + slope * x1), stroke: "#b4520c", "stroke-width": 1.6 }, svg);
+    $("dist-caption").textContent = `Least-squares slope ${num(slope, 3)} log₁₀ units per Å (Pearson r = ${num(r)}, ${pts.length} frames); ` +
+      `written as T_DA² ∝ exp(−βR) this is β = ${num(-2 * Math.LN10 * slope)} Å⁻¹. Frames are correlated in time, so r describes this run and is not a significance test.`;
+  } else {
+    $("dist-caption").textContent = "";
+  }
+}
+
+// ------------------------------------------------------------------ run details
+
+const PARAM_INFO = {
+  donor: "donor selection", acceptor: "acceptor selection", bridge: "atoms paths may use",
+  npaths: "paths kept per frame", epsc: "decay per covalent bond, ε_C",
+  epsh: "H-bond prefactor, ε_HB = epsh·exp(−exph(R−r0h))", exph: "H-bond decay constant (Å⁻¹)", r0h: "H-bond reference distance (Å)",
+  epsts: "through-space prefactor, ε_TS = epsts·exp(−expts(R−r0ts))", expts: "through-space decay constant (Å⁻¹)", r0ts: "through-space reference distance (Å)",
+  withh: "0: hydrogens stripped and H-bonds searched (H-bond steps possible); 1: no H-bond steps",
+  // hcut, hang, tscut, procut, cda: see the Pathways plugin documentation
+};
+
+function kvTable(rows) {
+  return `<table class="t">${rows.map(([k, v, d]) => `<tr><td>${esc(k)}</td><td><code>${esc(v)}</code>${d ? `<br><span class="muted">${esc(d)}</span>` : ""}</td></tr>`).join("")}</table>`;
+}
+
+function renderDetails() {
+  const run = S.state.run, p = run.params || {}, d = run.details || {}, s = S.state.stats || {};
+  $("params").innerHTML = Object.keys(p).length
+    ? kvTable(Object.entries(p).map(([k, v]) => [k, v, PARAM_INFO[k] || ""]))
+    : "<p class='hint'>run.json records no parameters.</p>";
+  const prov = [];
+  const add = (k, v) => { if (v != null && v !== "") prov.push([k, typeof v === "object" ? JSON.stringify(v) : String(v)]); };
+  add("tool", d.tool); add("plugin", d.plugin); add("VMD", d.vmd); add("pathcore", d.pathcore);
+  if (d.prmtop) { add("topology", d.prmtop.path); add("topology sha256", d.prmtop.sha256); }
+  if (d.trajectory) {
+    add("trajectory", d.trajectory.path);
+    add("trajectory frames", d.trajectory.n_frames);
+    add("trajectory time", d.trajectory.first_time_ps != null ? `${d.trajectory.first_time_ps}–${d.trajectory.last_time_ps} ps` : null);
+    add("trajectory size", d.trajectory.bytes != null ? `${(d.trajectory.bytes / 1e9).toFixed(2)} GB, modified ${d.trajectory.mtime}` : null);
+  }
+  add("frames requested", d.frames_requested); add("frame order", d.frame_order); add("workers", d.workers);
+  add("water", d.include_water == null ? null : d.include_water ? "included" : "left out"); add("bridge used", d.effective_bridge);
+  add("started", d.started_at); add("written", d.written_at);
+  const aliases = Object.entries(run.aliases || {});
+  if (aliases.length) add("display names", aliases.map(([k, v]) => `${k} = ${v}`).join(", "));
+  add("atom_index in paths.csv", p.withh === 0
+    ? "index within the plugin's pruned subsystem, hydrogens removed (withh = 0); not a topology index"
+    : "index within the plugin's pruned subsystem; not a topology index");
+  $("prov").innerHTML = prov.length ? kvTable(prov) : "<p class='hint'>run.json records no provenance.</p>";
+  $("methods").textContent = methodsText(run, p, d, s);
+  $("inputfile").textContent = run.input_file || "(not recorded)";
+  $("copy-methods").onclick = async () => {
+    const t = $("methods").textContent;
+    try { await navigator.clipboard.writeText(t); $("copy-methods").textContent = "copied"; }
+    catch (e) {
+      const r = document.createRange(); r.selectNodeContents($("methods"));
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      $("copy-methods").textContent = "selected: press Ctrl+C";
+    }
+    setTimeout(() => { $("copy-methods").textContent = "copy"; }, 2500);
+  };
+}
+
+function methodsText(run, p, d, s) {
+  const parts = [];
+  const nt = d.trajectory && d.trajectory.n_frames;
+  const span = run.t0_ps != null && nt ? ` (${(run.t0_ps / 1000).toFixed(1)}–${((run.t0_ps + (nt - 1) * run.dt_ps) / 1000).toFixed(1)} ns)` : "";
+  parts.push(`Electron tunnelling pathways from the donor (${p.donor}) to the acceptor (${p.acceptor}) were computed with the Pathways model ` +
+    `(${d.plugin || "Pathways plugin"} for VMD${vmdVersion(d.vmd)}), driven by ARIADNE, for ${s.n_selected ?? "?"} frames of the MD trajectory${span}.`);
+  if (p.epsc != null) {
+    parts.push(`Each covalent bond contributes a decay factor ε_C = ${p.epsc}; a hydrogen-bond step of length R contributes ε_HB = ${p.epsh}·exp[−${p.exph}(R − ${p.r0h ?? "?"})], ` +
+      `and a through-space jump ε_TS = ${p.epsts}·exp[−${p.expts}(R − ${p.r0ts ?? "?"})] (R in Å). ` +
+      (p.withh === 0 ? "Hydrogens were stripped and hydrogen bonds searched (withh = 0)" : "No hydrogen-bond steps were considered (withh = 1)") +
+      `${d.include_water === false ? "; water was left out" : ""}; ` +
+      `the coupling of a frame, T_DA, is the product of the factors along its best path.`);
+  }
+  if (s.n) {
+    let t = `Over the ${s.n} frames with a path we report the geometric mean of T_DA (${sciPlainText(s.geometric_mean_T)}), ⟨T_DA⟩ (${sciPlainText(s.mean_T)}) and ⟨T_DA²⟩ (${sciPlainText(s.mean_T2)})`;
+    if (s.ci95) {
+      t += `, with 95% percentile intervals from a circular moving-block bootstrap (blocks of ${s.block_ns} ns, ${s.n_boot} resamples, seed ${s.seed}); ` +
+        `the integrated autocorrelation time of log₁₀ T_DA, ${num(s.tau_int_ns, 3)} ns, was estimated with Sokal's automatic window (c = ${s.sokal_c})`;
+    }
+    parts.push(t + ".");
+  }
+  const g = S.geometry;
+  if (g && g.steps && g.steps.frames && !g.steps.error) {
+    parts.push(`Per-step decay factors were recomputed from the stored coordinates with the same parameters and agree with the plugin's T_DA to within ` +
+      `${g.steps.max_error.toExponential(0)} in log₁₀ for every frame.`);
+  }
+  return parts.join(" ");
+}
+function vmdVersion(s) {
+  const m = s && /version\s+([\d.]+)/.exec(s);
+  return m ? ` ${m[1]}` : "";
+}
+function sciPlainText(v) {
+  if (v == null) return "–";
+  const e = Math.floor(Math.log10(v));
+  return `${(v / 10 ** e).toFixed(2)} × 10^${e}`;
+}
+
+// ------------------------------------------------------------------ tabs, selection, rendering
+
+const PANES = {
+  overview: () => { renderCoupling(); renderTopRoutes(); },
+  explorer: () => { renderGraph(); if (S.geometry) renderDrivers(); },
+  routes: () => renderRoutes(),
+  bottlenecks: () => renderBottlenecks(),
+  statistics: () => renderStatistics(),
+  details: () => renderDetails(),
+};
+
+function renderPane() {
+  if (!S.state) return;
+  PANES[S.tab]();
+}
+
+function setTab(name) {
+  if (!PANES[name]) name = "overview";
+  S.tab = name;
+  document.querySelectorAll("#tabs button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.tab === name);
+    b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
+  });
+  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.dataset.pane === name));
+  // a sandboxed viewer may refuse history changes; the tab still switches
+  try { if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name); } catch (e) { /* ignore */ }
+  hideTip();
+  renderPane();
+  if (name === "explorer" && S.state) {
+    if (!V.started) init3D();
+    else if (V.stage) { V.stage.handleResize(); update3D(V.frameShown == null); }
+  }
+}
 
 function select(frame) {
   S.selected = frame;
-  renderStrip(); renderFrameInfo(); renderGraph(); renderLadder(); renderCoupling();
-  if (S.geometry) renderDrivers();
+  renderStrip(); renderFrameInfo(); renderPane();
   update3D();
   vmdGoto(false);
 }
@@ -1620,11 +1783,8 @@ function togglePlay() {
 }
 
 function renderAll() {
-  renderHeader(); renderStrip(); renderFrameInfo(); renderGraph(); renderLadder(); renderCoupling(); renderRoutes();
-  if (S.geometry) renderDrivers();
+  renderHeader(); renderSummary(); renderStrip(); renderFrameInfo(); renderPane();
 }
-
-// ------------------------------------------------------------------ wiring
 
 function wire() {
   $("strip").addEventListener("click", (evt) => { const f = stripFrameAt(evt); if (f != null) select(f); });
@@ -1632,9 +1792,8 @@ function wire() {
     const f = stripFrameAt(evt);
     if (f == null) return;
     const row = framesById().get(f);
-    const route = S.state.routes.find((r) => r.id === row[4]);
     showTip(evt, `frame ${f}${row[1] != null ? ` · ${(row[1] / 1000).toFixed(2)} ns` : ""}<br>` +
-      (row[2] ? `log₁₀ T_DA ${Math.log10(row[2]).toFixed(2)}<br>` : ["", "no path<br>", "error<br>"][row[3]]) + (route ? route.label : ""));
+      (row[2] ? `log₁₀ T_DA ${num(Math.log10(row[2]))}<br>route ${routeName(row[4])}` : ["", "no path", "error"][row[3]]));
   });
   $("strip").addEventListener("mouseleave", hideTip);
   $("prev").onclick = () => step(-1);
@@ -1644,24 +1803,55 @@ function wire() {
   for (const [id, key] of [["mode", "mode"], ["level", "level"]]) {
     $(id).querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
       S[key] = b.dataset.v;
-      $(id).querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      if (key === "level") { S.levelChosen = true; S.highlightEdge = null; }
+      setSeg(id, b.dataset.v);
       renderGraph();
     }));
   }
   $("weight").onchange = (e) => { S.weight = e.target.value; renderGraph(); };
-  $("pathonly").onchange = (e) => { S.pathOnly = e.target.checked; renderGraph(); };
   $("ghost").onchange = () => update3D();
   $("recenter").onclick = async () => {
     const c = await fetchCoords(S.selected);
     if (c) recentre3D(c, pathSceneIndices(S.selected) || []);
   };
+  $("route-search").addEventListener("input", (e) => { S.routeSearch = e.target.value; renderRoutes(); });
+  document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
   document.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+    if (["SELECT", "INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
     if (e.key === "ArrowLeft") { step(-1); e.preventDefault(); }
     if (e.key === "ArrowRight") { step(1); e.preventDefault(); }
-    if (e.key === " ") { togglePlay(); e.preventDefault(); }
+    if (e.key === " " && e.target.tagName !== "BUTTON") { togglePlay(); e.preventDefault(); }
   });
-  window.addEventListener("resize", () => renderAll());
+  let t = null;
+  window.addEventListener("resize", () => { clearTimeout(t); t = setTimeout(renderAll, 120); });
+  window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (PANES[h] && h !== S.tab) setTab(h); });
+}
+
+/** First frame to show: once the run is complete, the frame of the most
+ * frequent route whose log10 T_DA is closest to the run's geometric mean;
+ * while it runs, the first frame computed. */
+function typicalFrame() {
+  const st = S.state, s = st.stats || {};
+  if (st.run.status === "finished" && S.routesRanked.length && s.mean_log10_T != null) {
+    const top = S.routesRanked[0].id;
+    let best = null;
+    const has3d = EMBED && EMBED.coords ? (f) => String(f) in EMBED.coords : () => true;
+    for (const r of okFrames()) {
+      if (r[4] !== top || !has3d(r[0])) continue;
+      if (!best || Math.abs(Math.log10(r[2]) - s.mean_log10_T) < Math.abs(Math.log10(best[2]) - s.mean_log10_T)) best = r;
+    }
+    if (best) return best[0];
+  }
+  const done = st.progress.done_in_order || [];
+  return done.length ? done[0] : (st.frames[0] ? st.frames[0][0] : null);
+}
+
+/** Long paths are unreadable atom by atom: start at residue level. */
+function defaultLevel() {
+  if (S.levelChosen) return;
+  const lens = Object.values(S.state.paths).map((p) => p[0].length).sort((a, b) => a - b);
+  S.level = lens.length && quantile(lens, 0.5) > 20 ? "residue" : "atom";
+  setSeg("level", S.level);
 }
 
 async function poll(first = false) {
@@ -1670,16 +1860,18 @@ async function poll(first = false) {
   if (fresh) {
     const hadCoords = S.state && S.state.has_coords;
     S.state = fresh;
-    if (S.selected == null || !framesById().has(S.selected)) {
-      const done = fresh.progress.done_in_order || [];
-      S.selected = done.length ? done[0] : (fresh.frames[0] ? fresh.frames[0][0] : null);
+    updateDerived();
+    defaultLevel();
+    if (S.selected == null || !framesById().has(S.selected)) S.selected = typicalFrame();
+    if (first) {
+      const h = location.hash.slice(1);
+      setTab(PANES[h] ? h : "overview");
     }
     renderAll();
-    if (first || (!hadCoords && fresh.has_coords)) await init3D();
+    if (S.tab === "explorer" && (!V.started || (!hadCoords && fresh.has_coords))) await init3D();
     else if (V.sceneLoaded) update3D();
     refreshGeometry();
   }
-  if (!EMBED && !first) return;
 }
 
 (async function main() {

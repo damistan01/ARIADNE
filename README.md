@@ -309,7 +309,7 @@ structure represents the system.
 | `path_rank` | 0 is the dominant path, 1 the next best, … |
 | `t_da` | coupling of *that* path |
 | `step` | position along the path, starting at the donor |
-| `atom_index` | 0-based index into the pruned subsystem the plugin builds for that run (donor, acceptor and bridge, with water removed unless `--water`), not into the full topology. Use `segid`, `resid` and `atom_name` to find the atom in your own structure |
+| `atom_index` | 0-based index into the pruned subsystem the plugin builds for that run (donor, acceptor and bridge, with water removed unless `--water`), not into the full topology. With `withh = 0` the plugin also strips the hydrogens before it numbers the atoms, so the index counts heavy atoms only. Use `segid`, `resid` and `atom_name` to find the atom in your own structure |
 | `resid`, `resname`, `atom_name`, `segid` | which atom it is |
 | `bond_type` | `covalent`, `hbond` or `through_space` |
 
@@ -359,6 +359,8 @@ Other subcommands:
 | `ariadne monitor OUTDIR` | browser dashboard for a running or finished run ([Live monitor](#live-monitor)) |
 | `ariadne monitor OUTDIR --export report.html` | write the dashboard as one self-contained HTML file |
 | `ariadne monitor OUTDIR --export report.html --compact` | the same, keeping only the route-driver data the page shows; for runs with many routes this cuts the file several-fold (92 MB to 11 MB on a 1,000-frame, 226-route run) |
+| `ariadne monitor OUTDIR --alias HD2=His --alias FE1=Fe` | show residue names your own way on the page (display only; see [Live monitor](#live-monitor)) |
+| `ariadne monitor OUTDIR --block-ns 10` | bootstrap block length for the page's 95% intervals (default 5 ns) |
 | `ariadne coords OUTDIR` | store per-frame coordinates for a run made without them |
 
 Exit codes: 0 success, 1 usage or config error, 2 preflight failure,
@@ -465,72 +467,105 @@ server built into ARIADNE plus one page. On Windows with the calculation in
 WSL2, open the same address in a Windows browser. For a run on a remote
 machine, forward the port first: `ssh -L 8765:localhost:8765 host`.
 
-What the page shows:
+What the page shows. Above everything sits a **summary band**: the typical
+coupling (geometric mean of T_DA), ⟨T_DA⟩, ⟨T_DA²⟩, the coherence
+⟨T_DA⟩²/⟨T_DA²⟩, the spread between frames, how many independent samples the
+run holds, the donor–acceptor distance and the number of distinct routes, each
+with its 95% interval once the run has finished. Below it, the **frame strip**
+has one column per trajectory frame, coloured by route; click a frame to
+select it, ← and → step through frames and space plays them. While a run is
+going, pale columns are still to come and a triangle marks the frames being
+computed now. The line under the strip gives the selected frame's coupling,
+route and weakest step; the full list of steps folds out beneath it.
 
-- **Progress**: frames done, failed and running, effective seconds per frame,
-  ETA. The frame strip has one column per trajectory frame. Grey frames are
-  still to come and a triangle marks the frames being computed now, so you
-  can watch the coarse-to-fine order fill in. Click a frame to select it.
-  ← and → step through computed frames and space plays them.
-- **Pathway graph**: an abstract map of every atom any path has visited.
-  Residues are boxes, the donor is on the left and the acceptor on the right,
-  and each route has its own lane. *Selected frame* draws one frame's path
-  on that map. *Superimposed* overlays all computed frames: the more frames
-  use a jump, the darker and thicker it is drawn. Nothing is fitted to the
-  coordinates of any one frame. Weight by frame count, or by T_DA² (each
-  frame's share of the rate). Line style gives the step type (covalent solid,
-  H-bond dashed, through-space dotted). *Residues* collapses each residue to a
-  single node. With step costs (below), each step of the selected frame is
-  coloured and thickened by its cost −log10 ε, arrows point donor →
-  acceptor, the weakest step carries a *bottleneck* badge with its share of
-  −log10 T_DA, and hovering a step gives its distance, ε, cost and the running
-  log10 T_DA. *Only this path* hides everything else without moving anything,
-  so stepping through frames stays stable. In *Superimposed*, colour is a
-  jump's mean cost over the frames that use it, and width how often it is used.
-- **Decay ladder**: the selected frame's coupling as a staircase from the
-  donor (0) to the acceptor (log10 T_DA), one drop per step, consecutive
-  covalent bonds in a residue stacked as one bar. It names the bottleneck and
-  splits −log10 T_DA into covalent, H-bond and through-space parts. Clicking a
-  step highlights it in the graph and in 3D.
-- **Coupling over time**: log10 T_DA against time, coloured by route. Drag to
-  restrict the superimposed graph and the route table to a time window.
-- **Routes**: a route is the sequence of residues a path visits. The table
-  counts them, and the strip beneath shows when each route is in use, so
-  switching episodes stand out. Click a route to restrict the graph to it.
-- **3D**: the selected frame in a WebGL viewer, with the path drawn in the
-  `view_color_*` colours over the protein within `view_context_radius`.
-  Frames are superposed on the donor and acceptor residues so the view does
-  not jump around. *All paths* adds a faint overlay of a sample of other
-  frames' paths. *Open in VMD* starts a real VMD window on the same frame and
-  keeps it in step with the selection. That needs VMD and a display on the
-  machine running the monitor; pass `-p`/`-y` to `ariadne monitor` if the
-  inputs have moved.
-- **Route switch drivers**: which distances change when the path changes
-  route. For every frequent route, and every pair of the top routes, ARIADNE
-  measures each jump any path has made and the closest approach of every
-  pair of path residues, in every frame. It then ranks the distances by how
-  cleanly they separate the frames on that route from the rest (AUC), with
-  the threshold that does it best. Frames of a trajectory are correlated in
-  time, so read the AUC as a description of this run, not a significance
-  test.
+The rest is in tabs:
 
-**Step costs.** The graph and the decay ladder break each frame's coupling
-into its steps. pathcore gives every edge a decay factor
-ε = ε0·exp(−β(r − r0)), with (`epsc`, 0, 0) for covalent bonds (a constant),
-(`epsh`, `exph`, `r0h`) for H-bonds and (`epsts`, `expts`, `r0ts`) for
-through-space contacts, r being the heavy-atom distance. It then picks the
-path that minimises Σ −log10 ε = −log10 T_DA. ARIADNE recomputes each
-step's −log10 ε from the stored coordinates and the run's own parameters in
-`run.json`. It keeps a frame's decomposition only if the costs add up to
-the run's −log10 T_DA within 10⁻³ (on the 1KBI runs the largest residual is
-10⁻⁵). The step with the largest cost is the frame's bottleneck. Shortening a
-through-space gap there by 1 Å multiplies T_DA by e^β (3.0 at β = 1.1).
-Averages over frames are means of −log10 ε, i.e. geometric means of ε. An
-edge's average covers only the frames that use it, so read it as
-conditional on the path going that way. Runs without coordinates show the
-old, cost-free graph.
+- **Overview**: log10 T_DA against time (each frame a faint dot, the running
+  mean over one bootstrap block as a line, and the geometric mean with its
+  interval as a band), and the ten most frequent routes. A route is the
+  sequence of residues a path visits. Drag across the plot to restrict every
+  view to a time window; click a route to restrict them to its frames. The
+  eight most frequent routes have a colour each; all others share one.
+- **Explorer**: the **pathway graph**, the **3D view** and the **route switch
+  drivers**.
+  - The graph is an abstract map of the residues paths visit, the donor on the
+    left and the acceptor on the right. *Selected frame* draws one frame's
+    path on it; *Superimposed* overlays all shown frames, darker and thicker
+    for jumps more frames use, weighted by frame count or by T_DA² (each
+    frame's share of the rate). Line style gives the step type (covalent
+    solid, H-bond dashed, through-space dotted). *Atoms* opens each residue
+    into its atoms; runs whose paths are longer than 20 atoms start at
+    residue level. Residues on fewer than 2% of the shown paths are left out,
+    and the page says how many.
+  - The 3D view shows the selected frame in a WebGL viewer, with the path in
+    the `view_color_*` colours over the protein within
+    `view_context_radius`. Frames are superposed on the donor and acceptor
+    residues so the view does not jump around. *All paths* adds a faint
+    overlay of a sample of other frames' paths. *Open in VMD* starts a real
+    VMD window on the same frame and keeps it in step with the selection.
+    That needs VMD and a display on the machine running the monitor; pass
+    `-p`/`-y` to `ariadne monitor` if the inputs have moved.
+  - The drivers ask which distances change when the path changes route. For
+    every frequent route, and every pair of the top routes, ARIADNE measures
+    each jump any path has made and the closest approach of every pair of
+    path residues, in every frame. It ranks the distances by how cleanly they
+    separate the frames on that route from the rest (AUC: 0.5 no difference,
+    1 a perfect split) and gives the threshold that does it best, in words:
+    "shorter than 5.51 Å, true in 90% of route frames and 61% of the others".
+    Frames of a trajectory are correlated in time, so read the AUC as a
+    description of this run, not a significance test.
+- **Routes**: every route with its frame count, share and mean log10 T_DA,
+  with a filter box (`Tyr143` finds every route through Tyr143), and a raster
+  of when each route is in use, so switching episodes stand out.
+- **Bottlenecks**: where along a path the coupling is lost. Each step of a
+  path multiplies T_DA by its decay factor ε, so log10 T_DA is the sum of the
+  steps' log10 ε. The page shows that sum building up step by step for the
+  selected frame, with its three most expensive steps numbered and listed;
+  the most common weakest step across frames, grouped by residue pair; the
+  share of the decay spent on covalent, H-bond and through-space steps; and
+  the chokepoint residues, those on 90% or more of the paths.
+- **Statistics**: the summary numbers in full, with the distribution of
+  log10 T_DA, the standard error of its mean against block length, and log10
+  T_DA against the donor–acceptor distance.
+- **Run details**: the parameters, the provenance from `run.json`, the input
+  file, and a methods paragraph to copy.
 
-The 3D view, the step costs and the drivers need coordinates. A run keeps the coordinates of
+How the numbers are made:
+
+- *Averages.* The geometric mean (10 to the mean of log10 T_DA) describes a
+  typical frame. A nonadiabatic transfer rate goes with ⟨T_DA²⟩, which the
+  strongest frames dominate; the page also gives the share of ⟨T_DA²⟩ carried
+  by the strongest 5% of frames. The coherence ⟨T_DA⟩²/⟨T_DA²⟩ is 1 when every
+  frame has the same coupling and falls as they spread.
+- *Intervals.* Frames of a trajectory are correlated, so the 95% intervals
+  come from a circular moving-block bootstrap of the frames in time order:
+  blocks of `--block-ns` nanoseconds (default 5), 4,000 resamples, a fixed
+  seed, percentile intervals. The integrated autocorrelation time uses
+  Sokal's automatic window (c = 5); independent samples are given both as
+  n / 2τ_int and from block averaging. The intervals describe sampling noise
+  within one trajectory, not differences between independent replicas.
+  They appear only for a finished run whose frames are evenly spaced, all
+  have a path, and make at least ten blocks; otherwise the page says why
+  they are missing. The Statistics tab plots the standard error of the mean
+  against block length; when it is still rising well beyond the bootstrap
+  block length (by 20% or more), the page warns that the intervals are
+  likely too narrow, and a longer `--block-ns` is worth trying.
+- *Step costs.* The plugin reports a path's T_DA, not the factor of each
+  step. The page rebuilds the factors from the stored coordinates with the
+  run's own parameters (ε_C = `epsc`; ε_HB = `epsh`·exp(−`exph`(R − `r0h`));
+  ε_TS = `epsts`·exp(−`expts`(R − `r0ts`)), R rounded to 0.001 Å as the plugin
+  reads it) and checks every frame: if the factors of a frame do not multiply
+  to the plugin's T_DA within 10^-4 in log10, the frame is left out and listed.
+  On the flavocytochrome b2 runs they agree to 2×10^-6. This splits the
+  plugin's result into its steps; it does not search for paths or replace
+  the plugin.
+- *Residue names.* Standard amino acids are written glued to their number
+  (Tyr143), other residues with a space (HD2 66), since "HD266" could be read
+  two ways. `--alias RESNAME=LABEL` renames a residue for display, e.g.
+  `--alias HD2=His --alias FE1=Fe --alias PYR=pyruvate`; an alias that is a
+  three-letter amino-acid code is glued like one.
+
+The 3D view and the drivers need coordinates. A run keeps the coordinates of
 the atoms the plugin sees in `coords/` (about 180 kB per frame for a 15,000
 atom subsystem; `--no-coords` skips it). For a run made without them:
 
@@ -550,7 +585,11 @@ ariadne monitor pathways_WT/ --export report.html --export-frames 0:999:2
 It opens offline by double-click on any machine. Every frame is in the plots;
 `--export-frames` limits which ones carry 3D coordinates, to keep the file
 small (12 MB for 500 frames of 1KBI). A frame without them shows the nearest
-one that has them, and says so.
+one that has them, and says so. An exported file opens as a report: the
+progress bar and the live-run hints are left out, and the page starts on the
+most frequent route's frame closest to the geometric mean. `#bottlenecks`,
+`#statistics` and the other tab names can be added to the file's address to
+open it on that tab.
 
 ---
 

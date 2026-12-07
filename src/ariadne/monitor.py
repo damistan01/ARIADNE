@@ -23,9 +23,17 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import analysis, geometry, plan
+from . import analysis, geometry, plan, stepcost
+from .labels import parse_aliases
 
-__all__ = ["MonitorServer", "start_background", "build_parser", "main", "export_html"]
+__all__ = ["MonitorServer", "start_background", "build_parser", "main", "export_html",
+           "DEFAULT_BLOCK_NS"]
+
+# Bootstrap block length of the summary statistics, in ns: 20 blocks in a
+# 100 ns run. Whether it is long enough depends on the system; the page shows
+# the standard error against block length and warns when it is still rising
+# beyond this length. Shown on the page; set with --block-ns.
+DEFAULT_BLOCK_NS = 5.0
 
 STATIC_DIR = Path(__file__).resolve().parent / "monitor"
 _STATIC = {
@@ -39,8 +47,10 @@ _STATIC = {
 class RunData:
     """Cached views of one run directory, refreshed when its files change."""
 
-    def __init__(self, outdir: Path) -> None:
+    def __init__(self, outdir: Path, aliases: dict[str, str], block_ns: float) -> None:
         self.outdir = Path(outdir)
+        self.aliases = aliases
+        self.block_ns = block_ns
         self._lock = threading.Lock()
         self._state: dict | None = None
         self._scene: geometry.Scene | None = None
@@ -57,7 +67,7 @@ class RunData:
         version = analysis.run_version(self.outdir)
         with self._lock:
             if self._state is None or self._state["version"] != version:
-                self._state = analysis.load_state(self.outdir)
+                self._state = analysis.load_state(self.outdir, self.aliases, self.block_ns)
             return self._state
 
     # ---------------------------------------------------------------- scene
@@ -170,7 +180,9 @@ class RunData:
             scene, frame_routes, labels,
             [(a, b, t) for (a, b), t in jumps.items()],
             [r["key"] for r in state["residues"]],
+            aliases=self.aliases,
         )
+        result["steps"] = stepcost.step_costs(scene, state, state["run"]["params"])
         result["status"] = "ok"
         with self._lock:
             self._geometry = result
@@ -265,8 +277,9 @@ def _make_handler(data: RunData, vmd=None):
 class MonitorServer:
     def __init__(self, outdir: Path, host: str = "127.0.0.1", port: int = 8765,
                  vmd_bridge: bool = True, prmtop: Path | None = None,
-                 trajectory: Path | None = None) -> None:
-        self.data = RunData(outdir)
+                 trajectory: Path | None = None, aliases: dict[str, str] | None = None,
+                 block_ns: float = DEFAULT_BLOCK_NS) -> None:
+        self.data = RunData(outdir, aliases or {}, block_ns)
         self.vmd = None
         if vmd_bridge:
             from . import vmdbridge
@@ -300,13 +313,15 @@ def start_background(outdir: Path, port: int = 8765, host: str = "127.0.0.1") ->
 
 
 def export_html(outdir: Path, target: Path, frames_spec: str | None = None,
-                max_scene_atoms_radius: float | None = None, compact: bool = False) -> dict:
+                max_scene_atoms_radius: float | None = None, compact: bool = False,
+                aliases: dict[str, str] | None = None,
+                block_ns: float = DEFAULT_BLOCK_NS) -> dict:
     """Write a self-contained report page; returns a small summary.
 
     With ``compact``, the route-driver data is cut to what the page can show
     (see ``_compact_geometry``); every view of the page stays the same.
     """
-    data = RunData(outdir)
+    data = RunData(outdir, aliases or {}, block_ns)
     state = data.state()
     embed: dict = {"state": state, "scene": None, "coords": {}, "geometry": None}
     scene = data.scene()
@@ -429,6 +444,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "shows (ranked distances; closest atoms for the 3D frames). "
                              "Much smaller files for runs with many routes; the page "
                              "looks the same")
+    parser.add_argument("--alias", action="append", metavar="RESNAME=LABEL",
+                        help="display name for a residue name, e.g. --alias HD2=His "
+                             "--alias HM1=heme (repeatable; labels only)")
+    parser.add_argument("--block-ns", type=float, default=DEFAULT_BLOCK_NS,
+                        help="bootstrap block length in ns for the summary intervals "
+                             f"(default {DEFAULT_BLOCK_NS:g})")
     parser.add_argument("-p", "--prmtop", type=Path, default=None,
                         help="Open in VMD: topology, if the one in run.json has moved")
     parser.add_argument("-y", "--trajectory", type=Path, default=None,
@@ -438,18 +459,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        aliases = parse_aliases(args.alias)
+    except ValueError as exc:
+        print(f"ariadne monitor: {exc}", file=sys.stderr)
+        return 2
+    if args.block_ns <= 0:
+        print("ariadne monitor: --block-ns must be positive", file=sys.stderr)
+        return 2
     if not (args.rundir / "couplings.csv").exists() and not (args.rundir / "progress.json").exists():
         print(f"ariadne monitor: {args.rundir} does not look like an ARIADNE run "
               f"directory (no couplings.csv or progress.json yet)", file=sys.stderr)
         return 1
     if args.export:
         summary = export_html(args.rundir, args.export, args.export_frames,
-                              compact=args.compact)
+                              compact=args.compact, aliases=aliases,
+                              block_ns=args.block_ns)
         print(f"Wrote {args.export} ({summary['bytes'] / 1e6:.1f} MB, "
               f"3D for {summary['frames_3d']} frame(s))")
         return 0
     server = MonitorServer(args.rundir, host=args.host, port=args.port,
-                           prmtop=args.prmtop, trajectory=args.trajectory)
+                           prmtop=args.prmtop, trajectory=args.trajectory,
+                           aliases=aliases, block_ns=args.block_ns)
     print(f"ARIADNE monitor for {args.rundir}: {server.url}  (Ctrl-C to stop)", flush=True)
     try:
         server.serve_forever()
