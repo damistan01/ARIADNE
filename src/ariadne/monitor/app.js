@@ -578,6 +578,12 @@ function ladderSegments(fs) {
   return segs;
 }
 
+/* "HM1 925" rather than resLabel's "HM1925" when the residue name ends in a digit. */
+function ladderResLabel(rkey) {
+  const r = S.state.residues.find((x) => x.key === rkey);
+  if (!r) return rkey;
+  return /\d$/.test(r.resname) ? `${r.resname} ${r.resid}` : `${r.resname}${r.resid}`;
+}
 function fmtEps(e) { return e >= 1e-3 ? e.toPrecision(3) : e.toExponential(2); }
 function fmtLog(v) { return (v <= -0.0005 ? "−" + (-v).toFixed(3) : (0).toFixed(3)); }
 
@@ -591,16 +597,20 @@ function ladderStepTip(s, fs, header) {
 }
 
 function ladderMessage(svg, text) {
-  svg.setAttribute("viewBox", `0 0 ${svg.clientWidth || 800} 60`);
-  svg.style.height = "60px";
-  const t = el("text", { x: 8, y: 34, fill: "#6b6b70", "font-size": 13 }, svg);
-  t.textContent = text;
+  svg.style.display = "none";
+  const box = $("ladder-summary");
+  box.innerHTML = "";
+  const div = document.createElement("div");
+  div.className = "ladder-msg";
+  div.textContent = text;
+  box.appendChild(div);
 }
 
 function renderLadder() {
   const svg = $("ladder"), summary = $("ladder-summary"), legend = $("ladder-legend");
   svg.innerHTML = ""; summary.innerHTML = ""; legend.innerHTML = "";
   delete svg.dataset.end; delete svg.dataset.logt;
+  svg.style.display = "";
   const st = S.state;
   if (S.selected == null) { ladderMessage(svg, "No frame selected yet."); return; }
   const row = framesById().get(S.selected);
@@ -610,7 +620,7 @@ function renderLadder() {
   }
   if (!hasCosts()) {
     ladderMessage(svg, "No per-step couplings for this run: they are computed from the atom coordinates, and this run has none. " +
-      `Only the frame's total is known: log₁₀ T_DA = ${fmtLog(Math.log10(row[2]))}.`);
+      `Only this frame's total is known: log₁₀ T_DA = ${fmtLog(Math.log10(row[2]))}.`);
     return;
   }
   const fs = frameSteps(S.selected);
@@ -641,7 +651,7 @@ function renderLadder() {
   });
   const charW = 6.1, rowsEnd = [];
   for (const g of groups) {
-    g.label = resLabel(g.rk);
+    g.label = ladderResLabel(g.rk);
     g.cx = (X(g.i0) + X(g.i1)) / 2;
     const half = g.label.length * charW / 2;
     g.cx = Math.max(m.l - 20 + half, Math.min(W - 4 - half, g.cx));
@@ -664,7 +674,7 @@ function renderLadder() {
 
   // --- axes
   const ax = el("g", { class: "axis" }, svg);
-  const tickStep = span > 16 ? 4 : span > 8 ? 2 : span > 3 ? 1 : 0.5;
+  const tickStep = span > 20 ? 4 : span > 8 ? 2 : span > 3 ? 1 : 0.5;
   for (let v = 0; v >= yMin - 1e-9; v -= tickStep) {
     el("line", { x1: m.l, x2: W - m.r + 6, y1: Y(v), y2: Y(v), "stroke-opacity": v === 0 ? 0.9 : 0.45 }, ax);
     el("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end" }, ax).textContent = v === 0 ? "0" : "−" + (-v);
@@ -696,7 +706,7 @@ function renderLadder() {
   const lineAt = (x1, x2, v) => el("line", { x1, x2, y1: Y(v), y2: Y(v), stroke: "#8c887f", "stroke-width": 1 }, conn);
   for (let j = 0; j < n; j++) {
     const cx = X(j + 0.5);
-    lineAt(j === 0 ? X(0) : X(j - 0.5) + barW / 2, cx - barW / 2, segs[j].before);
+    lineAt(j === 0 ? X(0) : X(j - 0.5) + barW / 2, cx - barW / 2, -segs[j].before);
   }
   lineAt(X(n - 0.5) + barW / 2, W - m.r + 6, end);
   for (const x of [X(0), X(n)]) {
@@ -733,14 +743,14 @@ function renderLadder() {
     }
     // drop value inside the bar when there is room
     if (h >= 15 && barW >= 24) {
-      const fill = g.cost > 1.1 ? "#fff" : "#1d1d1f";
+      const fill = Math.max(...g.steps.map((s) => s.cost)) > 1.1 ? "#fff" : "#1d1d1f";
       el("text", { x: cx, y: top + h / 2 + 3.5, "text-anchor": "middle", "font-size": 10, fill,
         "font-variant-numeric": "tabular-nums" }, gEl).textContent = g.cost.toFixed(2);
     }
     // label under the bar: bond type (merged count), and distance for non-covalent jumps
     const lines = [];
     if (g.merged) lines.push(slot >= 40 ? `${g.steps.length} × cov` : `${g.steps.length}×`);
-    else lines.push(slot >= 34 ? LADDER_SHORT[g.code] : g.code === "c" ? "" : g.code === "h" ? "H" : "TS");
+    else lines.push(slot >= 70 ? LADDER_BOND[g.code] : slot >= 34 ? LADDER_SHORT[g.code] : g.code === "c" ? "" : g.code === "h" ? "H" : "TS");
     if (!g.merged && g.code !== "c" && g.steps[0].dist != null && slot >= 30) lines.push(`${g.steps[0].dist.toFixed(1)} Å`);
     const below = Y(-g.after) + 12;
     lines.forEach((txt, i) => {
@@ -756,7 +766,7 @@ function renderLadder() {
         height: Math.max(4, y1 - y0) + (i === 0 ? pad : 0) + (i === g.steps.length - 1 ? pad : 0),
         fill: "transparent" }, gEl);
       hit.style.cursor = "pointer";
-      const header = g.merged ? `${g.steps.length} covalent steps in ${resLabel(resKeyOf(s.a))}, ` +
+      const header = g.merged ? `${g.steps.length} covalent steps in ${ladderResLabel(resKeyOf(s.a))}, ` +
         `together ${g.cost.toFixed(3)} (${(100 * g.cost / fs.total).toFixed(1)}%); step ${i + 1} of ${g.steps.length}:` : "";
       hit.addEventListener("mousemove", (evt) => showTip(evt, ladderStepTip(s, fs, header)));
       hit.addEventListener("mouseleave", hideTip);
@@ -808,14 +818,14 @@ function renderLadder() {
   const add = (html) => { const s = document.createElement("span"); s.innerHTML = html; legend.appendChild(s); };
   for (const c of ["c", "h", "t"]) {
     add(`<svg width="16" height="14"><rect x="2" y="1" width="12" height="12" fill="${costColour(c === "c" ? 0.22 : c === "h" ? 0.5 : 1.5)}" ` +
-      `stroke="#1d1d1f" stroke-width="1.1" stroke-dasharray="${DASH[c]}"/></svg> ${LADDER_BOND[c]}`);
+      `stroke="#1d1d1f" stroke-width="1.1" stroke-dasharray="${DASH[c]}"/></svg> ${LADDER_BOND[c]} (${{ c: "cov", h: "H", t: "TS" }[c]})`);
   }
   const stops = [0, 0.25, 0.5, 0.75, 1].map((t) => `<stop offset="${t}" stop-color="${costColour(2 * t)}"/>`).join("");
   add(`<svg width="90" height="14"><defs><linearGradient id="ladder-grad">${stops}</linearGradient></defs>` +
     `<rect x="1" y="2" width="88" height="10" fill="url(#ladder-grad)" stroke="#cfccc5"/></svg> ` +
     `step cost −log₁₀ ε, 0 → ≥ 2 (ε 1 → ≤ 0.01)`);
-  add(`bar height = cost; numbers in bars = drop in log₁₀; “n × cov” = n covalent bonds within one residue, stacked`);
-  add(`thick outline = bottleneck; <span style="color:#b4520c">orange</span> = highlighted jump (click a bar)`);
+  add(`bar height and number = drop in log₁₀; “n × cov” = n covalent bonds inside one residue, stacked`);
+  add(`thick outline = bottleneck · <span style="color:#b4520c">orange</span> = highlighted jump (click a bar)`);
 }
 
 // ------------------------------------------------------------------ coupling plot
