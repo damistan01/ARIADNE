@@ -876,8 +876,288 @@ function renderGraphLegend(super_, costed, superCosts) {
 
 // ------------------------------------------------------------------ decay ladder
 
+// A waterfall of the selected frame's best path. x runs along the path (donor
+// left, acceptor right); y is the running log10 of the product of the step
+// couplings, Σ log10 eps, which starts at 0 at the donor and ends at
+// log10 T_DA at the acceptor. Each bar is one step and drops by its cost
+// -log10 eps. Runs of consecutive covalent steps inside one residue are drawn
+// as one stacked bar so the eye goes to the non-covalent jumps.
+
+const LADDER_BOND = { c: "covalent", h: "H-bond", t: "through-space" };
+const LADDER_SHORT = { c: "cov", h: "H-bond", t: "space" };
+
+/* Segments of a frameSteps() result: [{steps, code, merged, before, after,
+ * cost}] with before/after the running Σ cost (= -running log10) around the
+ * segment. Each step also gets before/after. */
+function ladderSegments(fs) {
+  const segs = [];
+  for (const s of fs.steps) {
+    const intra = s.code === "c" && resKeyOf(s.a) === resKeyOf(s.b);
+    const last = segs[segs.length - 1];
+    if (intra && last && last.intra && resKeyOf(last.steps[0].a) === resKeyOf(s.a)) last.steps.push(s);
+    else segs.push({ steps: [s], intra, code: s.code });
+  }
+  let run = 0;
+  for (const g of segs) {
+    g.before = run;
+    for (const s of g.steps) { s.before = run; run += s.cost; s.after = run; }
+    g.after = run;
+    g.cost = g.after - g.before;
+    g.merged = g.steps.length > 1;
+  }
+  return segs;
+}
+
+/* "HM1 925" rather than resLabel's "HM1925" when the residue name ends in a digit. */
+function ladderResLabel(rkey) {
+  const r = S.state.residues.find((x) => x.key === rkey);
+  if (!r) return rkey;
+  return /\d$/.test(r.resname) ? `${r.resname} ${r.resid}` : `${r.resname}${r.resid}`;
+}
+function fmtEps(e) { return e >= 1e-3 ? e.toPrecision(3) : e.toExponential(2); }
+function fmtLog(v) { return (v <= -0.0005 ? "−" + (-v).toFixed(3) : (0).toFixed(3)); }
+
+function ladderStepTip(s, fs, header) {
+  const dist = s.dist != null ? `${s.dist.toFixed(2)} Å` : "–";
+  return (header ? header + "<br>" : "") +
+    `<b>${atomLabel(s.a)} → ${atomLabel(s.b)}</b> · ${LADDER_BOND[s.code]}<br>` +
+    `distance ${dist} · ε = ${fmtEps(s.eps)}<br>` +
+    `cost −log₁₀ ε = ${s.cost.toFixed(3)} (${(100 * s.share).toFixed(1)}% of −log₁₀ T_DA = ${fs.total.toFixed(3)})<br>` +
+    `running log₁₀ ∏ε after this step: ${fmtLog(-s.after)}<br><i>click to highlight in graph and 3D</i>`;
+}
+
+function ladderMessage(svg, text) {
+  svg.style.display = "none";
+  const box = $("ladder-summary");
+  box.innerHTML = "";
+  const div = document.createElement("div");
+  div.className = "ladder-msg";
+  div.textContent = text;
+  box.appendChild(div);
+}
+
 function renderLadder() {
-  /* filled in below */
+  const svg = $("ladder"), summary = $("ladder-summary"), legend = $("ladder-legend");
+  svg.innerHTML = ""; summary.innerHTML = ""; legend.innerHTML = "";
+  delete svg.dataset.end; delete svg.dataset.logt;
+  svg.style.display = "";
+  const st = S.state;
+  if (S.selected == null) { ladderMessage(svg, "No frame selected yet."); return; }
+  const row = framesById().get(S.selected);
+  if (!row || row[3] !== 0 || !st.paths[String(S.selected)]) {
+    ladderMessage(svg, `Frame ${S.selected} has no pathway (${row ? ["ok", "no path", "error"][row[3]] : "not computed"}), so there is nothing to decompose.`);
+    return;
+  }
+  if (!hasCosts()) {
+    ladderMessage(svg, "No per-step couplings for this run: they are computed from the atom coordinates, and this run has none. " +
+      `Only this frame's total is known: log₁₀ T_DA = ${fmtLog(Math.log10(row[2]))}.`);
+    return;
+  }
+  const fs = frameSteps(S.selected);
+  if (!fs || !fs.hasCosts) {
+    ladderMessage(svg, `No per-step couplings for frame ${S.selected} (no coordinates for it, or its step costs did not reproduce T_DA). ` +
+      `Its total: log₁₀ T_DA = ${fmtLog(Math.log10(row[2]))}.`);
+    return;
+  }
+  const segs = ladderSegments(fs);
+  const logT = Math.log10(row[2]);
+  const end = -fs.total;
+  svg.dataset.end = end; svg.dataset.logt = logT;
+
+  // --- geometry
+  const W = Math.max(600, svg.clientWidth || 1000);
+  const n = segs.length;
+  const m = { l: 56, r: 128, t: 26, b: 0 };
+  const slot = (W - m.l - m.r) / n;
+  const barW = Math.max(4, Math.min(46, slot * 0.62));
+  const X = (i) => m.l + i * slot;              // node i: boundary before segment i
+
+  // residue groups over nodes (node 0 = donor atom, node j+1 = end of segment j)
+  const nodeAtoms = [segs[0].steps[0].a, ...segs.map((g) => g.steps[g.steps.length - 1].b)];
+  const groups = [];
+  nodeAtoms.forEach((aid, i) => {
+    const rk = resKeyOf(aid), last = groups[groups.length - 1];
+    if (last && last.rk === rk) last.i1 = i; else groups.push({ rk, i0: i, i1: i });
+  });
+  const charW = 6.1, rowsEnd = [];
+  for (const g of groups) {
+    g.label = ladderResLabel(g.rk);
+    g.cx = (X(g.i0) + X(g.i1)) / 2;
+    const half = g.label.length * charW / 2;
+    g.cx = Math.max(m.l - 20 + half, Math.min(W - 4 - half, g.cx));
+    let r = 0;
+    while (rowsEnd[r] != null && rowsEnd[r] > g.cx - half - 6) r++;
+    rowsEnd[r] = g.cx + half;
+    g.row = r;
+  }
+  const plotH = 220, labelBand = 40;            // bar labels below the bars
+  m.b = labelBand + 14 + 14 * rowsEnd.length + 18;
+  const H = m.t + plotH + m.b;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.height = H + "px";
+
+  const lo = Math.min(end, logT);
+  const span = Math.ceil(-lo + 1e-9);
+  const yMin = -Math.max(1, span);
+  const Y = (v) => m.t + (0 - v) / (0 - yMin) * plotH;
+  const yBase = m.t + plotH;
+
+  // --- axes
+  const ax = el("g", { class: "axis" }, svg);
+  const tickStep = span > 20 ? 4 : span > 8 ? 2 : span > 3 ? 1 : 0.5;
+  for (let v = 0; v >= yMin - 1e-9; v -= tickStep) {
+    el("line", { x1: m.l, x2: W - m.r + 6, y1: Y(v), y2: Y(v), "stroke-opacity": v === 0 ? 0.9 : 0.45 }, ax);
+    el("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end" }, ax).textContent = v === 0 ? "0" : "−" + (-v);
+  }
+  const yMid = m.t + plotH / 2;
+  el("text", { x: 12, y: yMid, transform: `rotate(-90 12 ${yMid})`, "text-anchor": "middle" }, ax)
+    .textContent = "running log₁₀ ∏ε";
+
+  // --- residue brackets along the bottom
+  const resTop = yBase + labelBand + 8;
+  const rg = el("g", { class: "axis" }, svg);
+  for (const g of groups) {
+    const x0 = X(g.i0), x1 = X(g.i1);
+    if (x1 - x0 > 1) {
+      el("path", { d: `M${x0},${resTop - 4} V${resTop} H${x1} V${resTop - 4}`, fill: "none", stroke: "#a9a59c" }, rg);
+    } else {
+      el("line", { x1: x0, x2: x0, y1: resTop - 5, y2: resTop + 1, stroke: "#a9a59c" }, rg);
+    }
+    const ty = resTop + 12 + 14 * g.row;
+    if (g.row > 0) el("line", { x1: (x0 + x1) / 2, x2: g.cx, y1: resTop + 1, y2: ty - 9, stroke: "#d6d3cc" }, rg);
+    const t = el("text", { x: g.cx, y: ty, "text-anchor": "middle", "font-size": 10.5, fill: "#444" }, rg);
+    t.textContent = g.label;
+  }
+  el("text", { x: W - m.r + 6, y: resTop + 12 + 14 * rowsEnd.length + 2, "text-anchor": "end" }, rg)
+    .textContent = "path from donor (left) to acceptor (right), grouped by residue";
+
+  // --- staircase: connectors at the running level between bars
+  const conn = el("g", {}, svg);
+  const lineAt = (x1, x2, v) => el("line", { x1, x2, y1: Y(v), y2: Y(v), stroke: "#8c887f", "stroke-width": 1 }, conn);
+  for (let j = 0; j < n; j++) {
+    const cx = X(j + 0.5);
+    lineAt(j === 0 ? X(0) : X(j - 0.5) + barW / 2, cx - barW / 2, -segs[j].before);
+  }
+  lineAt(X(n - 0.5) + barW / 2, W - m.r + 6, end);
+  for (const x of [X(0), X(n)]) {
+    const v = x === X(0) ? 0 : end;
+    el("circle", { cx: x, cy: Y(v), r: 3.2, fill: "#1d1d1f" }, conn);
+  }
+  el("text", { x: X(0) + 5, y: Y(0) - 6, "font-size": 10.5, fill: "#6b6b70" }, conn).textContent = "donor";
+
+  // --- bars
+  const bars = el("g", {}, svg);
+  const weakest = fs.steps[fs.weakest];
+  const hlKey = S.highlightEdge;
+  segs.forEach((g, j) => {
+    const cx = X(j + 0.5), x0 = cx - barW / 2;
+    const gEl = el("g", {}, bars);
+    // per-step fills, stacked
+    for (const s of g.steps) {
+      const y0 = Y(-s.before), y1 = Y(-s.after);
+      el("rect", { x: x0, y: y0, width: barW, height: Math.max(0.8, y1 - y0), fill: costColour(s.cost) }, gEl);
+    }
+    for (const s of g.steps.slice(1)) {
+      el("line", { x1: x0, x2: x0 + barW, y1: Y(-s.before), y2: Y(-s.before), stroke: "#1d1d1f", "stroke-opacity": 0.35, "stroke-width": 0.7 }, gEl);
+    }
+    const top = Y(-g.before), h = Math.max(0.8, Y(-g.after) - top);
+    const isWeak = g.steps.includes(weakest);
+    el("rect", { x: x0, y: top, width: barW, height: h, fill: "none", stroke: "#1d1d1f",
+      "stroke-width": isWeak && !g.merged ? 2.4 : 1.1, "stroke-dasharray": DASH[g.code] || "" }, gEl);
+    // highlighted edge (shared with the graph and 3D)
+    for (const s of g.steps) {
+      if (`${s.a}>${s.b}` !== hlKey) continue;
+      const y0 = Y(-s.before), y1 = Y(-s.after);
+      el("rect", { x: x0 - 3, y: y0 - 3, width: barW + 6, height: Math.max(0.8, y1 - y0) + 6, rx: 2,
+        fill: "none", stroke: "#ff2d55", "stroke-width": 2.6 }, gEl);
+    }
+    // drop value inside the bar when there is room
+    if (h >= 15 && barW >= 24) {
+      const fill = Math.max(...g.steps.map((s) => s.cost)) > 1.1 ? "#fff" : "#1d1d1f";
+      el("text", { x: cx, y: top + h / 2 + 3.5, "text-anchor": "middle", "font-size": 10, fill,
+        style: "font-variant-numeric: tabular-nums" }, gEl).textContent = g.cost.toFixed(2);
+    }
+    // label under the bar: bond type (merged count), and distance for non-covalent jumps
+    const lines = [];
+    if (g.merged) lines.push(slot >= 40 ? `${g.steps.length} × cov` : `${g.steps.length}×`);
+    else lines.push(slot >= 70 ? LADDER_BOND[g.code] : slot >= 34 ? LADDER_SHORT[g.code] : g.code === "c" ? "" : g.code === "h" ? "H" : "TS");
+    if (!g.merged && g.code !== "c" && g.steps[0].dist != null && slot >= 30) lines.push(`${g.steps[0].dist.toFixed(1)} Å`);
+    const below = Y(-g.after) + 12;
+    lines.forEach((txt, i) => {
+      if (!txt) return;
+      el("text", { x: cx, y: below + 11 * i, "text-anchor": "middle", "font-size": 9.5,
+        fill: g.code === "c" ? "#8c887f" : "#1d1d1f", "font-weight": g.code === "c" ? 400 : 600 }, gEl).textContent = txt;
+    });
+    // hit areas, one per step
+    g.steps.forEach((s, i) => {
+      const y0 = Y(-s.before), y1 = Y(-s.after);
+      const pad = g.merged ? 0 : 6;
+      const hit = el("rect", { x: X(j), y: (i === 0 ? y0 - pad : y0), width: slot,
+        height: Math.max(4, y1 - y0) + (i === 0 ? pad : 0) + (i === g.steps.length - 1 ? pad : 0),
+        fill: "transparent" }, gEl);
+      hit.style.cursor = "pointer";
+      const header = g.merged ? `${g.steps.length} covalent steps in ${ladderResLabel(resKeyOf(s.a))}, ` +
+        `together ${g.cost.toFixed(3)} (${(100 * g.cost / fs.total).toFixed(1)}%); step ${i + 1} of ${g.steps.length}:` : "";
+      hit.addEventListener("mousemove", (evt) => showTip(evt, ladderStepTip(s, fs, header)));
+      hit.addEventListener("mouseleave", hideTip);
+      hit.addEventListener("click", () => {
+        const key = `${s.a}>${s.b}`;
+        S.highlightEdge = S.highlightEdge === key ? null : key;
+        hideTip();
+        renderGraph(); renderLadder(); update3D();
+      });
+    });
+  });
+
+  // --- bottleneck callout
+  {
+    const j = segs.findIndex((g) => g.steps.includes(weakest));
+    const cx = X(j + 0.5), y = Y(-weakest.before) - 6;
+    const txt = `bottleneck ${(100 * weakest.share).toFixed(0)}%`;
+    // start at the bar's left edge: the space to its right at this level is
+    // free because the staircase only goes down
+    const tw = txt.length * 5.8;
+    const tx = Math.min(W - m.r - tw, cx - barW / 2);
+    el("text", { x: tx, y, "text-anchor": "start", "font-size": 10.5, "font-weight": 600, fill: "#1d1d1f" }, svg).textContent = txt;
+  }
+
+  // --- end value
+  {
+    const x = W - m.r + 12, y = Y(end);
+    const g = el("g", {}, svg);
+    el("text", { x, y: y - 16, "font-size": 10.5, fill: "#6b6b70" }, g).textContent = "acceptor: log₁₀ T_DA";
+    el("text", { x, y: y + 2, "font-size": 15, "font-weight": 700, fill: "#1d1d1f" }, g).textContent = fmtLog(logT);
+    el("text", { x, y: y + 17, "font-size": 10.5, fill: "#6b6b70" }, g).textContent = `T_DA = ${fmtSci(row[2])}`;
+    if (Math.abs(end - logT) > 5e-3) {
+      el("text", { x, y: y + 31, "font-size": 10.5, fill: "#c0392b" }, g).textContent = `Σ steps ${fmtLog(end)} (mismatch)`;
+    }
+  }
+
+  // --- summary
+  const by = { c: [0, 0], h: [0, 0], t: [0, 0] };
+  for (const s of fs.steps) { by[s.code][0] += s.cost; by[s.code][1] += 1; }
+  const parts = ["c", "h", "t"].filter((c) => by[c][1]).map((c) =>
+    `<span class="lk">${LADDER_BOND[c]}</span> ${by[c][0].toFixed(2)} (${(100 * by[c][0] / fs.total).toFixed(0)}%, ` +
+    `${by[c][1]} step${by[c][1] === 1 ? "" : "s"})`);
+  const w = weakest;
+  summary.innerHTML =
+    `<div><b>Frame ${S.selected}</b> · ${fs.steps.length} steps · −log₁₀ T_DA = ${fs.total.toFixed(3)} = ${parts.join(" + ")}</div>` +
+    `<div><b>Bottleneck</b> (largest single drop): ${atomLabel(w.a)} → ${atomLabel(w.b)} · ${LADDER_BOND[w.code]} · ` +
+    `${w.dist != null ? w.dist.toFixed(2) + " Å" : "–"} · ε = ${fmtEps(w.eps)} · −log₁₀ ε = ${w.cost.toFixed(3)}, ` +
+    `${(100 * w.share).toFixed(1)}% of −log₁₀ T_DA</div>`;
+
+  // --- legend
+  const add = (html) => { const s = document.createElement("span"); s.innerHTML = html; legend.appendChild(s); };
+  for (const c of ["c", "h", "t"]) {
+    add(`<svg width="16" height="14"><rect x="2" y="1" width="12" height="12" fill="${costColour(c === "c" ? 0.22 : c === "h" ? 0.5 : 1.5)}" ` +
+      `stroke="#1d1d1f" stroke-width="1.1" stroke-dasharray="${DASH[c]}"/></svg> ${LADDER_BOND[c]} (${{ c: "cov", h: "H", t: "TS" }[c]})`);
+  }
+  const stops = [0, 0.25, 0.5, 0.75, 1].map((t) => `<stop offset="${t}" stop-color="${costColour(2 * t)}"/>`).join("");
+  add(`<svg width="90" height="14"><defs><linearGradient id="ladder-grad">${stops}</linearGradient></defs>` +
+    `<rect x="1" y="2" width="88" height="10" fill="url(#ladder-grad)" stroke="#cfccc5"/></svg> ` +
+    `step cost −log₁₀ ε, 0 → ≥ 2 (ε 1 → ≤ 0.01)`);
+  add(`bar height and number = drop in log₁₀; “n × cov” = n covalent bonds inside one residue, stacked`);
+  add(`thick outline = bottleneck · <span style="color:#ff2d55">pink</span> = highlighted jump (click a bar)`);
 }
 
 // ------------------------------------------------------------------ coupling plot

@@ -97,3 +97,8 @@ svg text { font-family: inherit; }
 #graph .boxtext text { paint-order: stroke; stroke: #faf9f6; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
 #graph-card .graphwrap.scroll { overflow: auto; max-height: 640px; border: 1px solid var(--line); border-radius: 6px; }
 #graph-card .graphwrap.scroll #graph { max-width: none; }
+/* ladder */
+#ladder { width: 100%; height: 300px; display: block; }
+.ladder-summary { font-size: 12.5px; line-height: 1.6; min-height: 20px; font-variant-numeric: tabular-nums; }
+.ladder-summary .lk { color: var(--muted); }
+.ladder-msg { color: var(--muted); font-size: 13px; padding: 14px 4px; }

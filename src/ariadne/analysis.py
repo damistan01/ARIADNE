@@ -293,7 +293,7 @@ def load_state(outdir: Path) -> dict:
                 check["n_rejected"] += 1
                 continue
             step_dists[fkey] = [round(d, 3) for d in dists]
-            step_costs[fkey] = [round(c, 4) for c in costs]
+            step_costs[fkey] = [round(c, 6) for c in costs]  # 4 dp would bias Σ by ~5e-5 per covalent step
             check["n_decomposed"] += 1
         check["max_abs_residual"] = round(worst, 6)
     return {
