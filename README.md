@@ -503,7 +503,23 @@ What the page shows:
   time, so read the AUC as a description of this run, not a significance
   test.
 
-The 3D view and the drivers need coordinates. A run keeps the coordinates of
+**Step costs.** The graph and the decay ladder break each frame's coupling
+into its steps. pathcore gives every edge a decay factor
+ε = ε0·exp(−β(r − r0)), with (`epsc`, 0, 0) for covalent bonds (a constant),
+(`epsh`, `exph`, `r0h`) for H-bonds and (`epsts`, `expts`, `r0ts`) for
+through-space contacts, r being the heavy-atom distance. It then picks the
+path that minimises Σ −log10 ε = −log10 T_DA. ARIADNE recomputes each
+step's −log10 ε from the stored coordinates and the run's own parameters in
+`run.json`. It keeps a frame's decomposition only if the costs add up to
+the run's −log10 T_DA within 10⁻³ (on the 1KBI runs the largest residual is
+10⁻⁵). The step with the largest cost is the frame's bottleneck. Shortening a
+through-space gap there by 1 Å multiplies T_DA by e^β (3.0 at β = 1.1).
+Averages over frames are means of −log10 ε, i.e. geometric means of ε. An
+edge's average covers only the frames that use it, so read it as
+conditional on the path going that way. Runs without coordinates show the
+old, cost-free graph.
+
+The 3D view, the step costs and the drivers need coordinates. A run keeps the coordinates of
 the atoms the plugin sees in `coords/` (about 180 kB per frame for a 15,000
 atom subsystem; `--no-coords` skips it). For a run made without them:
 
