@@ -480,7 +480,18 @@ What the page shows:
   coordinates of any one frame. Weight by frame count, or by T_DA² (each
   frame's share of the rate). Line style gives the step type (covalent solid,
   H-bond dashed, through-space dotted). *Residues* collapses each residue to a
-  single node.
+  single node. With step costs (below), each step of the selected frame is
+  coloured and thickened by its cost −log10 ε, arrows point donor →
+  acceptor, the weakest step carries a *bottleneck* badge with its share of
+  −log10 T_DA, and hovering a step gives its distance, ε, cost and the running
+  log10 T_DA. *Only this path* hides everything else without moving anything,
+  so stepping through frames stays stable. In *Superimposed*, colour is a
+  jump's mean cost over the frames that use it, and width how often it is used.
+- **Decay ladder**: the selected frame's coupling as a staircase from the
+  donor (0) to the acceptor (log10 T_DA), one drop per step, consecutive
+  covalent bonds in a residue stacked as one bar. It names the bottleneck and
+  splits −log10 T_DA into covalent, H-bond and through-space parts. Clicking a
+  step highlights it in the graph and in 3D.
 - **Coupling over time**: log10 T_DA against time, coloured by route. Drag to
   restrict the superimposed graph and the route table to a time window.
 - **Routes**: a route is the sequence of residues a path visits. The table
