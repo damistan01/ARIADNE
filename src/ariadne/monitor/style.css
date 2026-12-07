@@ -146,3 +146,8 @@ table.t code { overflow-wrap: anywhere; }
 @media (pointer: coarse), (max-width: 600px) {
   button, select { min-height: 32px; min-width: 32px; }
 }
+
+/* nodes */
+#nodes { max-height: 520px; }
+table.t.nodes td { white-space: nowrap; }
+table.t.nodes .ci { font-size: 11px; }

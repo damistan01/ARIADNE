@@ -23,7 +23,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import analysis, geometry, plan, stepcost
+from . import analysis, geometry, nodestats, plan, stepcost
 from .labels import parse_aliases
 
 __all__ = ["MonitorServer", "start_background", "build_parser", "main", "export_html",
@@ -183,6 +183,7 @@ class RunData:
             aliases=self.aliases,
         )
         result["steps"] = stepcost.step_costs(scene, state, state["run"]["params"])
+        result["nodes"] = nodestats.node_stats(state, result["steps"])
         result["status"] = "ok"
         with self._lock:
             self._geometry = result

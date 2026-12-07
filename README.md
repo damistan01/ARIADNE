@@ -523,7 +523,21 @@ The rest is in tabs:
   selected frame, with its three most expensive steps numbered and listed;
   the most common weakest step across frames, grouped by residue pair; the
   share of the decay spent on covalent, H-bond and through-space steps; and
-  the chokepoint residues, those on 90% or more of the paths.
+  the chokepoint residues, those on 90% or more of the paths. A table gives,
+  for every residue (or atom) any path visits:
+  - the share of frames whose path visits it;
+  - the share of Σ T_DA² (the rate) those frames carry, and the ratio of the
+    two (above 1: it sits on the stronger-coupled paths);
+  - Δ log10 T_DA, the mean of frames that visit it minus those that don't;
+  - how often it is at one end of the frame's weakest step;
+  - the mean log10 ε of the weakest step touching it, and of the steps inside
+    the residue, over the frames that visit it.
+
+  It covers the whole run, with 95% intervals from the same moving-block
+  bootstrap as the summary statistics. Δ is an association within one
+  trajectory, not what a mutation would do. The "when used" columns only see
+  frames whose path chose the residue, so they are biased towards geometries
+  that favour it.
 - **Statistics**: the summary numbers in full, with the distribution of
   log10 T_DA, the standard error of its mean against block length, and log10
   T_DA against the donor–acceptor distance.

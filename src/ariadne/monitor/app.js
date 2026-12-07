@@ -1309,6 +1309,7 @@ function renderBottlenecks() {
   renderWorst(rows);
   renderBudget(rows);
   renderChoke();
+  renderNodes();
 }
 
 function renderStair() {
@@ -1465,6 +1466,58 @@ function renderChoke() {
   let html = list.map(([k, c]) => `<div class="oc"><span>${esc(resLabel(k))}</span><span class="t"><span class="f" style="width:${(100 * c / n).toFixed(1)}%"></span></span><span class="v">${pct(c / n)}</span></div>`).join("");
   html += `<div class="more">${nChoke} chokepoint residue(s) on ${pct(CHOKE_BAND)} or more of the paths; over ${rows.length} frame(s)${filterText()}.</div>`;
   $("choke").innerHTML = html;
+}
+
+// Per-residue / per-atom statistics from nodestats.py (whole run, not the
+// time window or route filter: the intervals need the full series).
+const NODES = { level: "res", sort: "use_t2" };
+function renderNodes() {
+  const box = $("nodes"), note = $("nodes-note");
+  const ns = S.geometry && S.geometry.nodes;
+  if (!ns || ns.error) { box.innerHTML = `<p class="hint">${ns ? esc(ns.error) : "Computing…"}</p>`; note.textContent = ""; return; }
+  const table = NODES.level === "res" ? ns.residues : ns.atoms;
+  const label = (k) => NODES.level === "res" ? resLabel(k) : atomLabel(+k);
+  const desc = NODES.sort !== "worst";   // weakest step: most negative first
+  const rows = Object.entries(table).sort((x, y) => {
+    const a = x[1][NODES.sort], b = y[1][NODES.sort];
+    if (a == null) return 1; if (b == null) return -1;
+    return desc ? b - a : a - b;
+  });
+  const civ = (r, k, f) => {
+    const c = r.ci95 && r.ci95[k];
+    return c ? `<br><span class="muted ci">${f(c[0])} to ${f(c[1])}</span>` : "";
+  };
+  const p1 = (x) => pct(x, 0);
+  const sg = (x) => (x > 0 ? "+" : "") + num(x);
+  let html = `<table class="t nodes"><tr><th>${NODES.level === "res" ? "residue" : "atom"}</th>` +
+    `<th class="num" title="share of frames whose best path visits it">on path</th>` +
+    `<th class="num" title="share of Σ T_DA² (the rate) from frames whose path visits it">share of T_DA²</th>` +
+    `<th class="num" title="share of T_DA² ÷ share of frames: above 1 = on the stronger-coupled paths">rate weight</th>` +
+    `<th class="num" title="mean log₁₀ T_DA of frames visiting it minus frames not visiting it; an association in this trajectory, not the effect of a mutation">Δ log₁₀ T_DA</th>` +
+    `<th class="num" title="share of frames whose weakest step has it at one end">at weakest step</th>` +
+    `<th class="num" title="mean log₁₀ ε of the weakest step touching it, over the frames that visit it (conditional on being used)">weakest step when used</th>` +
+    (NODES.level === "res" ? `<th class="num" title="mean summed log₁₀ ε of steps inside the residue, over frames that visit it">inside</th>` : "") + `</tr>`;
+  for (const [k, r] of rows) {
+    const w = r.use > 0 ? r.use_t2 / r.use : null;
+    html += `<tr><td>${esc(label(k))}<br><span class="muted">${r.n_used} frames</span></td>` +
+      `<td class="num">${p1(r.use)}${civ(r, "use", p1)}</td>` +
+      `<td class="num">${p1(r.use_t2)}${civ(r, "use_t2", p1)}</td>` +
+      `<td class="num">${w == null ? "–" : w.toFixed(2)}</td>` +
+      `<td class="num">${r.delta == null ? "–" : sg(r.delta)}${civ(r, "delta", sg)}</td>` +
+      `<td class="num">${p1(r.bottleneck)}${civ(r, "bottleneck", p1)}</td>` +
+      `<td class="num">${num(r.worst)}</td>` +
+      (NODES.level === "res" ? `<td class="num">${num(r.inside)}</td>` : "") + `</tr>`;
+  }
+  html += "</table>";
+  box.innerHTML = rows.length ? html : `<p class="hint">Nothing besides the donor and acceptor.</p>`;
+  const bits = [`Over all ${ns.n} frames with step costs; donor and acceptor residues (${ns.excluded_residues.map(resLabel).join(", ")}) and the end atoms are on every path and left out.`];
+  if (ns.ci_note) bits.push(`No intervals: ${ns.ci_note}`);
+  else bits.push(`95% intervals: circular moving-block bootstrap, ${ns.n_boot} resamples, blocks of ${ns.block_frames} frames (the run's block length), within this one trajectory; each row's interval is on its own, not corrected for the number of rows.` +
+    (NODES.level === "atom" ? ` Atoms on fewer than ${pct(ns.atom_ci_min_use)} of paths have none.` : "") +
+    ` Δ has no interval when fewer than ${ns.block_frames} frames (one block) are on either side.`);
+  bits.push(`"When used" columns describe only the frames whose path chose it, so they lean towards the geometries that made it worth choosing. Δ is an association within this trajectory; the effect of a mutation needs the knockout scan or a mutant run.`);
+  if (S.window || S.routeFilter != null) bits.push("This table ignores the time window and route filter.");
+  note.textContent = bits.join(" ");
 }
 
 // ------------------------------------------------------------------ statistics
@@ -1809,6 +1862,12 @@ function wire() {
     }));
   }
   $("weight").onchange = (e) => { S.weight = e.target.value; renderGraph(); };
+  $("nodes-level").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+    NODES.level = b.dataset.v;
+    $("nodes-level").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    renderNodes();
+  }));
+  $("nodes-sort").onchange = (e) => { NODES.sort = e.target.value; renderNodes(); };
   $("ghost").onchange = () => update3D();
   $("recenter").onclick = async () => {
     const c = await fetchCoords(S.selected);

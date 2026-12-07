@@ -160,6 +160,21 @@
       </div>
       <div id="choke"></div>
     </section>
+    <section class="card wide" id="nodes-card">
+      <div class="cardhead">
+        <h2>Residues and atoms on the paths</h2>
+        <div class="hint">How often each residue or atom is on the best path, how much of the rate those frames carry, and how often it sits at the frame's weakest step. Whole run, with 95% block-bootstrap intervals.</div>
+        <div class="controls">
+          <div class="seg" id="nodes-level"><button data-v="res" class="on">Residues</button><button data-v="atom">Atoms</button></div>
+          <label>sort by <select id="nodes-sort">
+            <option value="use_t2">share of T_DA²</option><option value="use">on path</option>
+            <option value="bottleneck">at weakest step</option><option value="delta">Δ log₁₀ T_DA</option>
+            <option value="worst">weakest step when used</option></select></label>
+        </div>
+      </div>
+      <div id="nodes" class="scroll"></div>
+      <div id="nodes-note" class="small muted"></div>
+    </section>
   </div>
 
   <div class="pane" data-pane="statistics">
