@@ -8,21 +8,25 @@
 </head>
 <body>
 <header id="top">
-  <div class="brand">ARIADNE <span>monitor</span></div>
+  <div class="brand">ARIADNE <span id="brand-kind">monitor</span></div>
   <div id="runname" class="runname"></div>
   <div id="status" class="pill">loading</div>
-  <div class="progresswrap">
+  <div id="runspan" class="small"></div>
+  <div class="progresswrap" id="progresswrap">
     <div class="progressbar"><div id="bar-ok"></div><div id="bar-nopath"></div><div id="bar-err"></div></div>
     <div id="progresstext" class="small"></div>
   </div>
   <div id="workers" class="small workers"></div>
 </header>
 
+<section id="summary" class="summary" aria-label="Summary"></section>
+<div id="summary-note" class="summary-note"></div>
+
 <main>
-  <section class="card wide" id="strip-card">
+  <section class="card" id="strip-card">
     <div class="cardhead">
       <h2>Frames</h2>
-      <div class="hint">Each column is one trajectory frame. Grey is still to compute, a triangle marks frames running now. Click a frame to select it; ←/→ step through computed frames; space plays.</div>
+      <div class="hint" id="strip-hint"></div>
       <div class="controls">
         <label>colour by
           <select id="strip-colour"><option value="route">route</option><option value="coupling">log₁₀ T_DA</option></select>
@@ -36,69 +40,175 @@
     <div id="frameinfo" class="frameinfo"></div>
   </section>
 
-  <section class="card graph-card" id="graph-card">
-    <div class="cardhead">
-      <h2>Pathway graph</h2>
-      <div class="controls">
-        <div class="seg" id="mode">
-          <button data-v="frame" class="on">Selected frame</button><button data-v="super">Superimposed</button>
-        </div>
-        <div class="seg" id="level">
-          <button data-v="atom" class="on">Atoms</button><button data-v="residue">Residues</button>
-        </div>
-        <label title="Superimposed: count every frame equally, or weight each frame by T_DA², its share of the rate">weight
-          <select id="weight"><option value="frames">frames</option><option value="t2">T_DA²</option></select>
-        </label>
+  <nav class="tabs" id="tabs" role="tablist">
+    <button data-tab="overview" class="on" role="tab">Overview</button>
+    <button data-tab="explorer" role="tab">Explorer</button>
+    <button data-tab="routes" role="tab">Routes</button>
+    <button data-tab="bottlenecks" role="tab">Bottlenecks</button>
+    <button data-tab="statistics" role="tab">Statistics</button>
+    <button data-tab="details" role="tab">Run details</button>
+  </nav>
+
+  <div class="pane on" data-pane="overview">
+    <section class="card wide" id="coupling-card">
+      <div class="cardhead">
+        <h2>Coupling over time</h2>
+        <div class="hint" id="coupling-hint">Faint dots are frames; the line is the running mean. Drag across the plot to restrict the graph and routes to a time window; double-click to clear.</div>
       </div>
-    </div>
-    <div id="filterinfo" class="filterinfo"></div>
-    <div class="graphwrap"><svg id="graph"></svg></div>
-    <div class="legend" id="graph-legend"></div>
-  </section>
-
-  <section class="card view-card" id="view-card">
-    <div class="cardhead">
-      <h2>3D</h2>
-      <div class="controls">
-        <label><input type="checkbox" id="ghost"> all paths (sampled)</label>
-        <button id="recenter" title="re-centre on the path">centre</button>
-        <button id="vmd" title="open this frame in VMD">Open in VMD</button>
-        <label id="vmdfollow-wrap" title="keep VMD on the selected frame"><input type="checkbox" id="vmdfollow" checked> follow</label>
+      <svg id="coupling"></svg>
+    </section>
+    <section class="card wide" id="top-routes-card">
+      <div class="cardhead">
+        <h2>Main routes</h2>
+        <div class="hint">A route is the sequence of residues a path visits. Click one to restrict the views to its frames.</div>
       </div>
-    </div>
-    <div id="viewer"><div id="viewer-msg" class="viewer-msg"></div></div>
-    <div id="viewer-note" class="small"></div>
-    <div id="vmdmsg" class="small"></div>
-  </section>
+      <div id="top-routes"></div>
+    </section>
+  </div>
 
-  <section class="card" id="coupling-card">
-    <div class="cardhead">
-      <h2>Coupling over time</h2>
-      <div class="hint">Drag across the plot to restrict the superimposed graph and routes to a time window; double-click to clear.</div>
-    </div>
-    <svg id="coupling"></svg>
-  </section>
+  <div class="pane" data-pane="explorer">
+    <section class="card graph-card" id="graph-card">
+      <div class="cardhead">
+        <h2>Pathway graph</h2>
+        <div class="controls">
+          <div class="seg" id="mode">
+            <button data-v="frame" class="on">Selected frame</button><button data-v="super">Superimposed</button>
+          </div>
+          <div class="seg" id="level">
+            <button data-v="atom" class="on">Atoms</button><button data-v="residue">Residues</button>
+          </div>
+          <label title="Superimposed: count every frame equally, or weight each frame by T_DA², its share of the rate">weight
+            <select id="weight"><option value="frames">frames</option><option value="t2">T_DA²</option></select>
+          </label>
+        </div>
+      </div>
+      <div id="filterinfo" class="filterinfo"></div>
+      <div class="graphwrap"><svg id="graph"></svg></div>
+      <div class="legend" id="graph-legend"></div>
+    </section>
 
-  <section class="card" id="routes-card">
-    <div class="cardhead">
-      <h2>Routes</h2>
-      <div class="hint">A route is the sequence of residues a path visits. Click one to highlight it and restrict the graph to its frames.</div>
-    </div>
-    <div id="routes"></div>
-    <canvas id="route-raster" height="10"></canvas>
-  </section>
+    <section class="card view-card" id="view-card">
+      <div class="cardhead">
+        <h2>3D</h2>
+        <div class="controls">
+          <label><input type="checkbox" id="ghost"> all paths (sampled)</label>
+          <button id="recenter" title="re-centre on the path">centre</button>
+          <button id="vmd" title="open this frame in VMD">Open in VMD</button>
+          <label id="vmdfollow-wrap" title="keep VMD on the selected frame"><input type="checkbox" id="vmdfollow" checked> follow</label>
+        </div>
+      </div>
+      <div id="viewer"><div id="viewer-msg" class="viewer-msg"></div></div>
+      <div id="viewer-note" class="small"></div>
+      <div id="vmdmsg" class="small"></div>
+    </section>
 
-  <section class="card wide" id="drivers-card">
-    <div class="cardhead">
-      <h2>Route switch drivers</h2>
-      <div class="controls"><select id="comparison"></select></div>
-    </div>
-    <div id="drivers-note" class="hint"></div>
-    <div class="drivers">
-      <div id="drivers-table"></div>
-      <div><svg id="driver-plot"></svg><div id="driver-caption" class="small"></div></div>
-    </div>
-  </section>
+    <section class="card wide" id="drivers-card">
+      <div class="cardhead">
+        <h2>Route switch drivers</h2>
+        <div class="controls"><select id="comparison"></select></div>
+      </div>
+      <div id="drivers-note" class="hint"></div>
+      <div class="drivers">
+        <div id="drivers-table" class="scroll"></div>
+        <div><svg id="driver-plot"></svg><div id="driver-caption" class="small"></div></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="pane" data-pane="routes">
+    <section class="card wide" id="routes-card">
+      <div class="cardhead">
+        <h2>All routes</h2>
+        <div class="hint">Every route, most frequent first. Click one to restrict the views to its frames.</div>
+        <div class="controls"><input id="route-search" type="search" placeholder="filter, e.g. Tyr143" aria-label="filter routes"></div>
+      </div>
+      <canvas id="route-raster" height="10"></canvas>
+      <div class="small muted" id="raster-caption"></div>
+      <div id="routes" class="scroll"></div>
+    </section>
+  </div>
+
+  <div class="pane" data-pane="bottlenecks">
+    <div id="steps-note" class="note wide"></div>
+    <section class="card wide" id="stair-card">
+      <div class="cardhead">
+        <h2>Decay along the selected frame's path</h2>
+        <div class="hint">Each step multiplies the coupling by its decay factor ε, so log₁₀ T_DA falls step by step. Covalent steps are small even stairs; jumps are cliffs. The three most expensive steps are numbered.</div>
+      </div>
+      <svg id="stair"></svg>
+      <ol id="necks" class="necks"></ol>
+      <p id="stair-note" class="small muted"></p>
+    </section>
+    <section class="card" id="worst-card">
+      <div class="cardhead">
+        <h2>Most common worst steps</h2>
+        <div class="hint">The single most expensive step of each frame's path, grouped by residue pair.</div>
+      </div>
+      <div id="worst" class="scroll"></div>
+    </section>
+    <section class="card" id="budget-card">
+      <div class="cardhead">
+        <h2>Where the decay is spent</h2>
+        <div class="hint">Share of log₁₀ T_DA by step type, averaged over frames.</div>
+      </div>
+      <div id="budget"></div>
+    </section>
+    <section class="card wide" id="choke-card">
+      <div class="cardhead">
+        <h2>Chokepoint residues</h2>
+        <div class="hint">Share of frames whose best path passes through each residue (shown from 30%; donor and acceptor left out). The shaded band marks 90% and above, a chokepoint.</div>
+      </div>
+      <div id="choke"></div>
+    </section>
+  </div>
+
+  <div class="pane" data-pane="statistics">
+    <section class="card" id="stats-card">
+      <div class="cardhead"><h2>Summary statistics</h2></div>
+      <div id="stats-table" class="scroll"></div>
+    </section>
+    <section class="card" id="hist-card">
+      <div class="cardhead">
+        <h2>Distribution of log₁₀ T_DA</h2>
+        <div class="hint">The three averages always come in this order. The geometric mean describes a typical frame; ⟨T_DA²⟩, which sets a nonadiabatic rate, is pulled up by the strongest frames.</div>
+      </div>
+      <svg id="hist"></svg>
+    </section>
+    <section class="card" id="sem-card">
+      <div class="cardhead">
+        <h2>How many independent samples</h2>
+        <div class="hint">Standard error of mean log₁₀ T_DA against block length. It levels off once blocks are longer than the slowest correlation; if it is still rising at the longest blocks, the run has not sampled its slow motions fully.</div>
+      </div>
+      <svg id="sem"></svg>
+    </section>
+    <section class="card" id="dist-card">
+      <div class="cardhead">
+        <h2>Coupling against donor–acceptor distance</h2>
+        <div class="hint">One dot per frame; least-squares line. Distances from the stored coordinates.</div>
+      </div>
+      <svg id="dist"></svg>
+      <div id="dist-caption" class="small muted"></div>
+    </section>
+  </div>
+
+  <div class="pane" data-pane="details">
+    <section class="card" id="params-card">
+      <div class="cardhead"><h2>Parameters</h2></div>
+      <div id="params" class="scroll"></div>
+    </section>
+    <section class="card" id="prov-card">
+      <div class="cardhead"><h2>Provenance</h2></div>
+      <div id="prov" class="scroll"></div>
+    </section>
+    <section class="card wide" id="methods-card">
+      <div class="cardhead">
+        <h2>Methods text</h2>
+        <div class="controls"><button id="copy-methods">copy</button></div>
+      </div>
+      <p id="methods" class="methods"></p>
+      <details><summary>Input file</summary><pre id="inputfile"></pre></details>
+    </section>
+  </div>
 </main>
 <div id="tooltip" class="tooltip"></div>
 <script src="/static/ngl.js"></script>

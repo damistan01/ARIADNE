@@ -11,8 +11,9 @@ import json
 import math
 from pathlib import Path
 
-from . import viewconfig, writer
+from . import runstats, viewconfig, writer
 from .geometry import atom_key, residue_key
+from .labels import residue_label
 from .parse import STATUS_OK
 
 __all__ = ["VMD_RGB", "vmd_hex", "load_state", "route_signature", "run_version"]
@@ -75,7 +76,9 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-def load_state(outdir: Path) -> dict:
+def load_state(outdir: Path, aliases: dict[str, str], block_ns: float) -> dict:
+    """The dashboard's state. aliases rename residues for display (labels.py);
+    block_ns is the bootstrap block length of the summary statistics."""
     outdir = Path(outdir)
     run = _read_json(outdir / "run.json")
     progress = _read_json(outdir / "progress.json")
@@ -151,7 +154,7 @@ def load_state(outdir: Path) -> dict:
             "id": rid,
             "residues": list(signature),
             "label": " → ".join(
-                f"{residue_info[r][0]}{residue_info[r][1]}" for r in signature
+                residue_label(residue_info[r][0], residue_info[r][1], aliases) for r in signature
             ),
             "count": len(frames),
             "mean_log10_t_da": sum(logs) / len(logs) if logs else None,
@@ -175,6 +178,7 @@ def load_state(outdir: Path) -> dict:
         resname, resid, segid = residue_info[rkey]
         residues.append({
             "key": rkey, "resname": resname, "resid": resid, "segid": segid,
+            "label": residue_label(resname, resid, aliases),
             "x": sum(xs) / len(xs), "lane": lanes.get(rkey, 0),
         })
     residues.sort(key=lambda r: (r["x"], r["key"]))
@@ -204,6 +208,19 @@ def load_state(outdir: Path) -> dict:
 
     params = run.get("params", {})
     coords_dir = outdir / "coords"
+    status = progress.get("status") or run.get("status") or "finished"
+    ok = [r for r in sorted(by_frame.values(), key=lambda r: r.frame)
+          if r.status == STATUS_OK and r.t_da]
+    stats = runstats.summarise(
+        [r.frame for r in ok], [r.t_da for r in ok], dt, block_ns,
+        n_selected=progress.get("n_selected") or len(records),
+        complete=status == "finished",
+    )
+    details = {k: run.get(k) for k in ("tool", "plugin", "vmd", "pathcore", "prmtop",
+                                       "trajectory", "started_at", "written_at",
+                                       "frame_order", "workers", "frames_requested",
+                                       "include_water", "effective_bridge")
+               if run.get(k) is not None}
     return {
         "version": run_version(outdir),
         "run": {
@@ -211,7 +228,7 @@ def load_state(outdir: Path) -> dict:
             "donor": params.get("donor"),
             "acceptor": params.get("acceptor"),
             "npaths": params.get("npaths"),
-            "status": progress.get("status") or run.get("status") or "finished",
+            "status": status,
             "frame_order": progress.get("frame_order") or run.get("frame_order"),
             "n_frames": n_frames,
             "t0_ps": t0,
@@ -223,7 +240,12 @@ def load_state(outdir: Path) -> dict:
             },
             "view_radius": view.view_radius,
             "context_radius": view.view_context_radius,
+            "params": params,
+            "details": details,
+            "input_file": input_text,
+            "aliases": aliases,
         },
+        "stats": stats,
         "progress": {k: v for k, v in progress.items()
                      if k not in ("frame_finished_at",)},
         "atoms": atoms,
