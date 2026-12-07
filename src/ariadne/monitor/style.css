@@ -95,3 +95,5 @@ svg text { font-family: inherit; }
 #graph-legend .dashes { display: inline-flex; gap: 12px; }
 #graph-legend .legend-note { flex: 1 1 100%; line-height: 1.4; }
 #graph .boxtext text { paint-order: stroke; stroke: #faf9f6; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+#graph-card .graphwrap.scroll { overflow: auto; max-height: 640px; border: 1px solid var(--line); border-radius: 6px; }
+#graph-card .graphwrap.scroll #graph { max-width: none; }

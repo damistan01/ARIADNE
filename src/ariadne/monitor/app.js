@@ -366,7 +366,7 @@ const ATOM_FONT = 9.5;
 
 function layout() {
   const st = S.state;
-  const W = Math.max(600, $("graph").clientWidth || 800);
+  const W = Math.max(600, $("graph").parentNode.clientWidth || 800);
   const atomsByRes = new Map();
   st.atoms.forEach((a, id) => {
     const k = `${a[4]}:${a[2]}`;
@@ -564,7 +564,18 @@ function renderGraph() {
   }
   const L = layout();
   svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
-  svg.style.height = Math.min(620, Math.max(200, svg.clientWidth * L.H / L.W)) + "px";
+  // A drawing that would shrink below ~90 % is shown at full size in a
+  // scrolling box instead, so that labels stay readable.
+  const wrap = svg.parentNode, avail = wrap.clientWidth || L.W;
+  const fits = L.W <= avail * 1.1 && avail * L.H / L.W <= 620 / 0.9;
+  wrap.classList.toggle("scroll", !fits);
+  if (fits) {
+    svg.style.width = "";
+    svg.style.height = Math.min(620, Math.max(200, avail * L.H / L.W)) + "px";
+  } else {
+    svg.style.width = L.W + "px";
+    svg.style.height = L.H + "px";
+  }
   const defs = el("defs", {}, svg);
   const rows = filteredFrames();
   const agg = aggregate(rows, S.level, S.weight);
@@ -784,13 +795,40 @@ function renderGraph() {
       (costed ? `, Σ −log₁₀ ε = ${fp.fs.total.toFixed(2)} = −log₁₀ T_DA` : ", no per-step costs (no coordinates)") +
       (pathOnly ? " · only this path shown" : ` · on top of all ${rows.length} shown frame(s) in grey`);
   }
-  $("filterinfo").textContent = info + (bits.length && (super_ || !pathOnly) ? " · restricted to " + bits.join(", ") : "");
+  $("filterinfo").textContent = info + (bits.length && (super_ || !pathOnly) ? " · restricted to " + bits.join(", ") : "") +
+    (fits ? "" : " · large graph: scroll to see all of it");
+  // bring the selected frame's path into view once per selection, if it is off screen
+  if (!fits && fp && S.graphScrolledFor !== `${S.selected}|${S.level}`) {
+    S.graphScrolledFor = `${S.selected}|${S.level}`;
+    const pts = [...fp.nodes].map((n) => nodePoint(L, n)).filter(Boolean);
+    const x0 = Math.min(...pts.map((q) => q.x)), x1 = Math.max(...pts.map((q) => q.x));
+    const y0 = Math.min(...pts.map((q) => q.y)), y1 = Math.max(...pts.map((q) => q.y));
+    const seen = x0 >= wrap.scrollLeft && x1 <= wrap.scrollLeft + wrap.clientWidth &&
+      y0 >= wrap.scrollTop && y1 <= wrap.scrollTop + wrap.clientHeight;
+    if (!seen) {
+      wrap.scrollLeft = Math.max(0, (x0 + x1) / 2 - wrap.clientWidth / 2);
+      wrap.scrollTop = Math.max(0, (y0 + y1) / 2 - wrap.clientHeight / 2);
+    }
+  }
   renderGraphLegend(super_, costed, superCosts);
+}
+
+/* Cost of a covalent step as the run computed it (it depends only on the
+ * run's parameters), or null if no frame has per-step costs. */
+function covalentCost() {
+  for (const [f, costs] of Object.entries(S.state.step_costs || {})) {
+    const p = S.state.paths[f];
+    if (!p) continue;
+    const k = p[1].indexOf("c", 1);
+    if (k > 0) return costs[k - 1];
+  }
+  return null;
 }
 
 function renderGraphLegend(super_, costed, superCosts) {
   const legend = $("graph-legend");
   legend.innerHTML = "";
+  const cov = covalentCost();
   const add = (html, cls) => {
     const span = document.createElement("span");
     if (cls) span.className = cls;
@@ -805,16 +843,16 @@ function renderGraphLegend(super_, costed, superCosts) {
       `<stop offset="${t}" stop-color="${costColour(COST_DOMAIN[0] + t * (COST_DOMAIN[1] - COST_DOMAIN[0]))}"/>`).join("");
     const ticks = [0, 0.5, 1, 1.5, 2].map((v) => {
       const x = x0 + (x1 - x0) * v / COST_DOMAIN[1];
-      const eps = { 0: "1", 0.5: "0.32", 1: "0.1", 1.5: "0.032", 2: "0.01" }[v];
+      const eps = { 0: "1", 0.5: "0.32", 1: "0.1", 1.5: "0.032", 2: "≤0.01" }[v];
       return `<line x1="${x}" y1="13" x2="${x}" y2="25" stroke="#6b6b70"/>` +
         `<text x="${x}" y="10" text-anchor="middle">${v === 2 ? "≥2" : v}</text>` +
         `<text x="${x}" y="36" text-anchor="middle">${eps}</text>`;
     }).join("");
-    const cov = x0 + (x1 - x0) * 0.2218 / COST_DOMAIN[1];
+    const covX = cov == null ? null : x0 + (x1 - x0) * Math.min(cov, COST_DOMAIN[1]) / COST_DOMAIN[1];
     add(`<span class="cbtitle">${super_ ? "mean step cost when used" : "step cost"}<br>−log₁₀ ε<br><span class="cbsub">ε</span></span>` +
       `<svg class="costbar" width="${w}" height="40"><defs><linearGradient id="graph-costgrad">${stops}</linearGradient></defs>` +
       `<rect x="${x0}" y="14" width="${x1 - x0}" height="10" fill="url(#graph-costgrad)" stroke="#cfccc5"/>` +
-      `<path d="M${cov},14 l-3,-4 h6 z" fill="#1d1d1f"/>${ticks}</svg>`, "costbar-wrap");
+      (covX == null ? "" : `<path d="M${covX},14 l-3,-4 h6 z" fill="#1d1d1f"><title>covalent step</title></path>`) + `${ticks}</svg>`, "costbar-wrap");
   }
   const dashes = [["c", "covalent"], ["h", "H-bond"], ["t", "through-space"]].map(([code, name]) =>
     `<span><svg width="34" height="10"><line x1="3" y1="5" x2="31" y2="5" stroke="#1d1d1f" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="${DASH[code]}"/></svg> ${name}</span>`).join("");
@@ -825,11 +863,13 @@ function renderGraphLegend(super_, costed, superCosts) {
       : "Darker and thicker = jump used in more frames.", "legend-note");
   } else if (costed) {
     add("Colour and width = step cost −log₁₀ ε (thick and dark = weak link); arrows point donor → acceptor. " +
-      "Numbers are step costs (covalent steps 0.22, ▾ on the bar, not labelled). " +
+      `Numbers are step costs${cov == null ? "" : ` (covalent steps ${cov.toFixed(2)}, ▾ on the bar, are not labelled)`}. ` +
       "<b>Bottleneck</b> = the largest single-step cost; % = its share of −log₁₀ T_DA." +
-      (S.level === "residue" ? " “inside” = Σ cost of the steps within a residue." : ""), "legend-note");
+      (S.level === "residue" ? " “inside” = Σ cost of the steps within a residue." : "") +
+      (S.pathOnly ? "" : " Grey = every jump in the shown frames."), "legend-note");
   } else {
-    add("Coloured = the selected frame's path (VMD colours), arrows donor → acceptor; grey = every jump seen" +
+    add("Coloured = the selected frame's path (VMD colours), arrows donor → acceptor" +
+      (S.pathOnly ? "" : "; grey = every jump in the shown frames") +
       (hasCosts() ? "" : ". No per-step costs in this run (no coordinates)."), "legend-note");
   }
 }
