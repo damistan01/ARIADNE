@@ -82,7 +82,9 @@ def step_costs(scene: Scene, state: dict, params: dict) -> dict:
         if error > TOLERANCE:
             failed.append([frame, f"step costs miss log10 T_DA by {error:.2e}"])
             continue
-        frames[fkey] = {"c": [round(c, 4) for c in cs], "r": [round(r, 3) for r in rs],
+        # 6 decimals: rounding every covalent step (log10 0.6 = -0.221849) to 4
+        # decimals biased long paths' sums by up to 3e-3 against log10 T_DA
+        frames[fkey] = {"c": [round(c, 6) for c in cs], "r": [round(r, 3) for r in rs],
                         "r_da": round(math.dist(pts[0], pts[-1]), 3)}
     return {"frames": frames, "failed": failed, "max_error": max_error,
             "n_checked": n_checked, "tolerance": TOLERANCE, "params": p}
