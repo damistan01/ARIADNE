@@ -745,7 +745,7 @@ function renderLadder() {
     if (h >= 15 && barW >= 24) {
       const fill = Math.max(...g.steps.map((s) => s.cost)) > 1.1 ? "#fff" : "#1d1d1f";
       el("text", { x: cx, y: top + h / 2 + 3.5, "text-anchor": "middle", "font-size": 10, fill,
-        "font-variant-numeric": "tabular-nums" }, gEl).textContent = g.cost.toFixed(2);
+        style: "font-variant-numeric: tabular-nums" }, gEl).textContent = g.cost.toFixed(2);
     }
     // label under the bar: bond type (merged count), and distance for non-covalent jumps
     const lines = [];
@@ -784,9 +784,11 @@ function renderLadder() {
     const j = segs.findIndex((g) => g.steps.includes(weakest));
     const cx = X(j + 0.5), y = Y(-weakest.before) - 6;
     const txt = `bottleneck ${(100 * weakest.share).toFixed(0)}%`;
-    const half = txt.length * 2.9;
-    const tx = Math.max(m.l + half, Math.min(W - m.r - half, cx));
-    el("text", { x: tx, y, "text-anchor": "middle", "font-size": 10.5, "font-weight": 600, fill: "#1d1d1f" }, svg).textContent = txt;
+    // start at the bar's left edge: the space to its right at this level is
+    // free because the staircase only goes down
+    const tw = txt.length * 5.8;
+    const tx = Math.min(W - m.r - tw, cx - barW / 2);
+    el("text", { x: tx, y, "text-anchor": "start", "font-size": 10.5, "font-weight": 600, fill: "#1d1d1f" }, svg).textContent = txt;
   }
 
   // --- end value
