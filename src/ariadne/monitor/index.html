@@ -46,6 +46,7 @@
         <div class="seg" id="level">
           <button data-v="atom" class="on">Atoms</button><button data-v="residue">Residues</button>
         </div>
+        <label id="pathonly-wrap" title="Selected frame: hide residues and atoms its best path does not visit (everything keeps its place)"><input type="checkbox" id="pathonly" checked> only this path</label>
         <label title="Superimposed: count every frame equally, or weight each frame by T_DA², its share of the rate">weight
           <select id="weight"><option value="frames">frames</option><option value="t2">T_DA²</option></select>
         </label>

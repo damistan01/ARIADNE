@@ -82,3 +82,15 @@ svg text { font-family: inherit; }
 .axis text { font-size: 10.5px; fill: var(--muted); }
 .axis line, .axis path { stroke: #cfccc5; }
 @media (max-width: 1000px) { main { grid-template-columns: 1fr; } .drivers { grid-template-columns: 1fr; } }
+
+/* graph */
+#graph .costlabel, #graph .atomname { paint-order: stroke; stroke: #fff; stroke-width: 3px; stroke-linejoin: round; }
+#graph .badge { cursor: default; }
+#pathonly-wrap:has(input:disabled) { opacity: .45; }
+#graph-legend { align-items: center; row-gap: 6px; }
+#graph-legend .costbar-wrap { display: inline-flex; align-items: center; gap: 4px; }
+#graph-legend .cbtitle { font-size: 11px; line-height: 1.25; text-align: right; }
+#graph-legend .cbsub { color: #8a877f; }
+#graph-legend .costbar text { font-size: 10px; fill: var(--muted); }
+#graph-legend .dashes { display: inline-flex; gap: 12px; }
+#graph-legend .legend-note { flex: 1 1 100%; line-height: 1.4; }
