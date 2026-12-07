@@ -363,6 +363,7 @@ Other subcommands:
 | `ariadne monitor OUTDIR --block-ns 10` | bootstrap block length for the page's 95% intervals (default 5 ns) |
 | `ariadne compare WT_OUT MUT_OUT --export compare.html` | compare two finished runs, the second against the first ([Comparing two runs](#comparing-two-runs)) |
 | `ariadne coords OUTDIR` | store per-frame coordinates for a run made without them |
+| `ariadne linkmap OUTDIR` | the residue link map: strongest pathcore edge between every pair of path residues, per frame (needs VMD, the topology and the trajectory) |
 
 Exit codes: 0 success, 1 usage or config error, 2 preflight failure,
 3 one or more workers failed.
@@ -539,6 +540,19 @@ The rest is in tabs:
   trajectory, not what a mutation would do. The "when used" columns only see
   frames whose path chose the residue, so they are biased towards geometries
   that favour it.
+
+  The **residue link map** (after `ariadne linkmap OUTDIR`) covers every
+  pair of residues that any best path visits. For each frame it finds the
+  strongest single edge of pathcore's graph between them, whether or not the
+  best path took it. It summarises that edge over the run: how often the pair
+  is linked, its mean log10 ε (a geometric-mean ε) with a 95% interval, the
+  bond types, how often the best path steps directly between the two, and
+  which atom pairs give it. A run stores no covalent or H-bond lists, so the
+  command recomputes them per frame the way the plugin does (PDB round trip,
+  `measure hbonds hcut hang` with hydrogens). It also applies pathcore's own
+  edge rules and its per-frame atom sphere (|DA|/2 + procut around the D–A
+  midpoint). It checks every best-path step against the result and refuses
+  to write a map if any step disagrees.
 - **Statistics**: the summary numbers in full, with the distribution of
   log10 T_DA, the standard error of its mean against block length, and log10
   T_DA against the donor–acceptor distance.
