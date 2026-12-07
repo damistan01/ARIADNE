@@ -361,7 +361,7 @@ function renderFrameInfo() {
 
 // ------------------------------------------------------------------ graph layout
 
-const ATOM_DX = 25;      // atom column spacing, room for 9.5 px atom names
+const ATOM_DX = 28;      // atom column spacing, room for 9.5 px atom names
 const ATOM_FONT = 9.5;
 
 function layout() {
@@ -429,6 +429,12 @@ function edgeGeom(L, e, bend) {
   }
   const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
   const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1;
+  // edges between atoms on one row bend more, so they do not run over the atoms between
+  // (upwards, away from the atom names; parallel edges keep their own side)
+  if (S.level === "atom" && Math.abs(dy) < 4) {
+    const up = dx > 0 ? -1 : 1;
+    bend = (bend < 0 ? -up : up) * (Math.abs(bend) < 1 ? 1.6 : Math.abs(bend) + 1.2);
+  }
   const off = bend * Math.min(40, len / 5);
   return { p, q, c: { x: mx - dy / len * off, y: my + dx / len * off } };
 }
@@ -572,23 +578,26 @@ function renderGraph() {
   const pathAtoms = new Set(fp ? fp.fs.steps.flatMap((s) => [s.a, s.b]) : []);
   const usedRes = new Set([...agg.nodes.keys()].map((n) => (S.level === "atom" ? resKeyOf(n) : n)));
 
-  // residue boxes (positions never depend on the toggle, so frames do not reflow)
+  // residue boxes (positions never depend on the toggle, so frames do not reflow);
+  // their names go on a layer above the edges
+  const boxLayer = el("g", {}, svg), edgeLayer = el("g", {}, svg), boxText = el("g", { class: "boxtext" }, svg);
   for (const b of L.boxes.values()) {
     const onPath = pathRes.has(b.key);
     if (pathOnly && !onPath) continue;
-    const g = el("g", { class: "resbox" }, svg);
-    if (!usedRes.has(b.key) && !onPath) g.setAttribute("opacity", 0.35);
+    const g = el("g", { class: "resbox" }, boxLayer);
+    const tg = el("g", {}, boxText);
+    if (!usedRes.has(b.key) && !onPath) { g.setAttribute("opacity", 0.35); tg.setAttribute("opacity", 0.35); }
     const visits = S.level === "residue" ? (agg.nodes.get(b.key) || 0) / (agg.total || 1) : 0;
     el("rect", {
       x: b.x, y: b.y, width: b.w, height: b.h, rx: 7,
-      fill: S.level === "residue" && !fp ? `rgba(29,29,31,${0.04 + 0.5 * visits})` : (onPath && fp ? "#f4f1ea" : "#faf9f6"),
+      fill: S.level === "residue" && !fp ? `rgba(29,29,31,${0.04 + 0.3 * visits})` : (onPath && fp ? "#f4f1ea" : "#faf9f6"),
       stroke: onPath && fp ? "#a9a59c" : "#cfccc5",
     }, g);
-    const label = el("text", { x: b.x + 7, y: b.y + 13, "font-size": 11, "font-weight": 600, fill: "#444" }, g);
+    const label = el("text", { x: b.x + 7, y: b.y + 13, "font-size": 11, "font-weight": 600, fill: "#333" }, tg);
     label.textContent = `${b.r.resname}${b.r.resid}`;
     const inside = fp && costed && S.level === "residue" ? fp.intra.get(b.key) : null;
     if (inside) {
-      const t = el("text", { x: b.x + 7, y: b.y + 28, "font-size": 10, fill: "#6b6b70" }, g);
+      const t = el("text", { x: b.x + 7, y: b.y + b.h - 6, "font-size": 10, fill: "#555" }, tg);
       t.textContent = `inside ${inside.cost.toFixed(2)}`;
     }
     g.addEventListener("mousemove", (evt) => {
@@ -612,7 +621,6 @@ function renderGraph() {
     g.addEventListener("mouseleave", hideTip);
   }
 
-  const edgeLayer = el("g", {}, svg);
   const maxW = Math.max(...[...agg.edges.values()].map((e) => e.w), 1e-300);
 
   // bend parallel edges between the same pair
@@ -703,7 +711,7 @@ function renderGraph() {
       const mid = edgeMid(g);
       const top = el("path", { d, fill: "none", stroke: colour, "stroke-width": w, "stroke-linecap": cap,
         "stroke-dasharray": dash }, edgeLayer);
-      if (mid.len > 18) top.setAttribute("marker-mid", arrowMarker(defs, `arw${i}`, colour, 7 + 0.9 * w));
+      if (mid.len > 40) top.setAttribute("marker-mid", arrowMarker(defs, `arw${i}`, colour, 7 + 0.9 * w));
       const hit = el("path", { d, fill: "none", stroke: "transparent", "stroke-width": Math.max(10, w + 4), class: "hit-path" }, labelLayer);
       hit.style.cursor = "pointer";
       hit.addEventListener("mousemove", (evt) => showTip(evt, stepTip(s, fp)));
@@ -811,7 +819,7 @@ function renderGraphLegend(super_, costed, superCosts) {
   add(dashes, "dashes");
   if (super_) {
     add(superCosts
-      ? "Width = how often the jump is used. Colour = its mean −log₁₀ ε over the frames that use it (geometric-mean ε; T_DA²-weighted with weight T_DA²); grey = no cost data."
+      ? "Width = how often the jump is used. Colour = its mean −log₁₀ ε over the frames that use it (= geometric-mean ε; weighted by T_DA² when weight is T_DA²); grey = no cost data."
       : "Darker and thicker = jump used in more frames.", "legend-note");
   } else if (costed) {
     add("Colour and width = step cost −log₁₀ ε (thick and dark = weak link); arrows point donor → acceptor. " +
