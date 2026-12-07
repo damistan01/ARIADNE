@@ -58,7 +58,7 @@ def run_version(outdir: Path) -> str:
     """Cheap change stamp: sizes and mtimes of the files the state reads."""
     outdir = Path(outdir)
     parts = []
-    for name in ("couplings.csv", "paths.csv", "progress.json", "run.json"):
+    for name in ("couplings.csv", "paths.csv", "progress.json", "run.json", "linkmap.json"):
         path = outdir / name
         if path.exists():
             st = path.stat()
@@ -255,4 +255,16 @@ def load_state(outdir: Path, aliases: dict[str, str], block_ns: float) -> dict:
         "paths": paths,
         "routes": routes,
         "has_coords": (coords_dir / "scene.pdb").exists(),
+        "linkmap": _linkmap(outdir, paths),
     }
+
+
+def _linkmap(outdir: Path, paths: dict) -> dict | None:
+    """linkmap.json (ariadne linkmap), flagged stale if the run has changed since."""
+    lm = _read_json(outdir / "linkmap.json")
+    if not lm:
+        return None
+    if lm.get("n") != len(paths):
+        lm = {"stale": f"made over {lm.get('n')} frames; the run now has {len(paths)} with a "
+                       "path. Run `ariadne linkmap` again."}
+    return lm

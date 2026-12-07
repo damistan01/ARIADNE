@@ -199,3 +199,10 @@ h3.sub { font-size: 13.5px; margin: 18px 0 6px; }
 @media (max-width: 1000px) { .answers { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fr { grid-template-columns: minmax(0, 1fr) minmax(8em, 11em); } .fr svg { grid-column: 1 / -1; } .fr .holds { grid-column: 1 / -1; } .fr.ax svg { grid-column: 1 / -1; } .fr.ax > div { display: none; } }
 @media (max-width: 700px) { .two { grid-template-columns: 1fr; } .dr { grid-template-columns: minmax(0, 1fr) auto; } .dr svg { grid-column: 1 / -1; order: 3; } .dr.head { display: none; } }
 @media (max-width: 600px) { .answers { grid-template-columns: 1fr; } .answers > div { padding: 10px 12px; } .answers .big { font-size: 22px; } .jump { position: static; padding: 0 10px; flex-wrap: wrap; } .jump a { padding: 8px 8px; } #scatter { height: 300px; } }
+
+/* linkmap */
+.linkmap { display: grid; grid-template-columns: minmax(0, auto) minmax(260px, 1fr); gap: 16px; align-items: start; }
+.lm-plot { overflow: auto; }
+.lm-side h3 { font-size: 13px; margin: 6px 0 2px; }
+#linkmap { display: block; }
+@media (max-width: 1000px) { .linkmap { grid-template-columns: 1fr; } }

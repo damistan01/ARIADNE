@@ -175,6 +175,17 @@
       <div id="nodes" class="scroll"></div>
       <div id="nodes-note" class="small muted"></div>
     </section>
+    <section class="card wide" id="linkmap-card">
+      <div class="cardhead">
+        <h2>Residue link map</h2>
+        <div class="hint">For every pair of residues on any best path: the strongest single edge of pathcore's graph between them in each frame, whether or not the best path used it. Above the diagonal: how strong it typically is. Below: how often the best path steps directly between the two. Hover a cell for details, click it for the atom pairs.</div>
+      </div>
+      <div class="linkmap">
+        <div class="lm-plot"><svg id="linkmap"></svg><div class="legend" id="linkmap-legend"></div></div>
+        <div class="lm-side"><div id="linkmap-detail"></div><div id="linkmap-lists"></div></div>
+      </div>
+      <div id="linkmap-note" class="small muted"></div>
+    </section>
   </div>
 
   <div class="pane" data-pane="statistics">

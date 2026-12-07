@@ -1302,6 +1302,7 @@ function renderBottlenecks() {
     for (const id of ["necks", "worst", "budget", "choke"]) $(id).innerHTML = "";
     $("stair-note").textContent = "";
     if (S.state.residues.length) renderChoke(); // needs paths only
+    renderLinkMap();
     return;
   }
   renderStair();
@@ -1310,6 +1311,7 @@ function renderBottlenecks() {
   renderBudget(rows);
   renderChoke();
   renderNodes();
+  renderLinkMap();
 }
 
 function renderStair() {
@@ -1517,6 +1519,117 @@ function renderNodes() {
     ` Δ has no interval when fewer than ${ns.block_frames} frames (one block) are on either side.`);
   bits.push(`"When used" columns describe only the frames whose path chose it, so they lean towards the geometries that made it worth choosing. Δ is an association within this trajectory; the effect of a mutation needs the knockout scan or a mutant run.`);
   if (S.window || S.routeFilter != null) bits.push("This table ignores the time window and route filter.");
+  note.textContent = bits.join(" ");
+}
+
+// ------------------------------------------------------------------ link map
+// linkmap.json from `ariadne linkmap`: per residue pair, the strongest single
+// pathcore edge between them in each frame (log10 eps), summarised over the run.
+
+const LM_MIN = -2.5;    // colour floor for log10 eps (eps = 0.003)
+const LM = { sel: null };
+function lmStrength(le) {   // white (weak) -> dark blue (eps = 1)
+  const t = Math.max(0, Math.min(1, (le - LM_MIN) / -LM_MIN));
+  const a = [244, 247, 251], b = [8, 48, 107];
+  const c = a.map((v, k) => Math.round(v + t * (b[k] - v)));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+function lmUse(u) {         // white -> dark orange
+  const t = Math.max(0, Math.min(1, Math.sqrt(u)));
+  const a = [255, 245, 235], b = [166, 54, 3];
+  const c = a.map((v, k) => Math.round(v + t * (b[k] - v)));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+function lmAtom(key) { const [s, r, n] = key.split(":"); return `${resLabel(`${s}:${r}`)} ${n}`; }
+function lmEps(le) { return (10 ** le).toPrecision(2); }
+function lmTip(p) {
+  const ci = p.ci95 && p.ci95.mean ? ` (95% CI ${num(p.ci95.mean[0])} to ${num(p.ci95.mean[1])})` : "";
+  const ty = Object.entries(p.types).filter(([, v]) => v > 0).map(([k, v]) => `${TYPE_NAME[k]} ${pct(v)}`).join(", ");
+  return `<b>${esc(resLabel(p.a))} – ${esc(resLabel(p.b))}</b><br>` +
+    `linked in ${pct(p.linked)} of frames (${p.n_linked})<br>` +
+    `strongest link, mean log₁₀ ε ${num(p.mean)}${ci} (geometric-mean ε ${lmEps(p.mean)})<br>` +
+    `10–90% of frames: ${num(p.p10)} to ${num(p.p90)}<br>` +
+    `type of the strongest link: ${ty}<br>` +
+    `best path steps directly between them in ${pct(p.path)} of frames<br>` +
+    `<i>click for the atom pairs</i>`;
+}
+function renderLinkMap() {
+  const svg = $("linkmap"), note = $("linkmap-note"), lists = $("linkmap-lists"), detail = $("linkmap-detail");
+  const lm = S.state.linkmap;
+  svg.innerHTML = ""; lists.innerHTML = ""; detail.innerHTML = ""; $("linkmap-legend").innerHTML = "";
+  if (!lm || lm.stale || lm.error) {
+    svg.style.display = "none";
+    note.textContent = lm && lm.stale ? `The link map is out of date: ${lm.stale}` :
+      "No link map for this run. Make one with: ariadne linkmap RUNDIR (needs VMD, the topology and the trajectory; about two minutes per 1000 frames for a short path).";
+    return;
+  }
+  svg.style.display = "";
+  const res = lm.residues, n = res.length, at = new Map(res.map((r, i) => [r, i]));
+  const pair = new Map(lm.pairs.map((p) => [`${p.a}|${p.b}`, p]));
+  const lab = Math.min(110, 12 + 7 * Math.max(...res.map((r) => resLabel(r).length)));
+  const cell = Math.max(9, Math.min(34, Math.floor((Math.min(svg.parentNode.clientWidth || 700, 760) - lab - 10) / n)));
+  const W = lab + n * cell + 10, H = lab + n * cell + 10;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("width", W); svg.setAttribute("height", H);
+  const fs = Math.max(8, Math.min(12, cell * 0.7));
+  res.forEach((r, i) => {
+    txt(svg, lab - 4, lab + i * cell + cell / 2 + fs / 3, resLabel(r), { "text-anchor": "end", "font-size": fs });
+    const t = txt(svg, lab + i * cell + cell / 2 + fs / 3, lab - 4, resLabel(r), { "text-anchor": "start", "font-size": fs,
+      transform: `rotate(-60 ${lab + i * cell + cell / 2 + fs / 3} ${lab - 4})` });
+  });
+  for (let i = 0; i < n; i++) {
+    el("rect", { x: lab + i * cell, y: lab + i * cell, width: cell, height: cell, fill: "#e9e6df" }, svg);
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const a = res[Math.min(i, j)], b = res[Math.max(i, j)];
+      const p = pair.get(`${a}|${b}`);
+      const x = lab + j * cell, y = lab + i * cell;
+      if (!p) { el("rect", { x, y, width: cell, height: cell, fill: "#fff", stroke: "#f1efe9" }, svg); continue; }
+      const upper = i < j;
+      const fill = upper ? lmStrength(p.mean) : (p.path > 0 ? lmUse(p.path) : "#fff");
+      const r = el("rect", { x, y, width: cell, height: cell, fill, stroke: "#fff", "stroke-width": 0.6 }, svg);
+      if (upper && p.linked < 0.999) r.setAttribute("fill-opacity", (0.25 + 0.75 * p.linked).toFixed(2));
+      if (LM.sel === `${a}|${b}`) { r.setAttribute("stroke", "#ff2d55"); r.setAttribute("stroke-width", 2); }
+      r.style.cursor = "pointer";
+      r.addEventListener("mousemove", (evt) => showTip(evt, lmTip(p)));
+      r.addEventListener("mouseleave", hideTip);
+      r.addEventListener("click", () => { LM.sel = LM.sel === `${a}|${b}` ? null : `${a}|${b}`; renderLinkMap(); });
+    }
+  }
+  // legend
+  const leg = $("linkmap-legend");
+  const bar = (f, lo, hi, title, fmt) => {
+    const stops = [...Array(11).keys()].map((k) => `<stop offset="${k * 10}%" stop-color="${f(lo + (hi - lo) * k / 10)}"/>`).join("");
+    const id = "g" + Math.random().toString(36).slice(2, 8);
+    return `<span>${title} <svg width="120" height="12"><defs><linearGradient id="${id}">${stops}</linearGradient></defs><rect width="120" height="10" fill="url(#${id})" stroke="#ccc"/></svg> ${fmt}</span>`;
+  };
+  leg.innerHTML = bar(lmStrength, LM_MIN, 0, "above: strongest link, mean log₁₀ ε", `${num(LM_MIN, 1)} (ε ${lmEps(LM_MIN)}) → 0 (ε 1); faded = not linked in every frame`) +
+    bar(lmUse, 0, 1, "below: best path steps between them", "0 → 100% of frames");
+  // selected pair: atom pairs
+  if (LM.sel && pair.get(LM.sel)) {
+    const p = pair.get(LM.sel);
+    detail.innerHTML = `<h3>${esc(resLabel(p.a))} – ${esc(resLabel(p.b))}</h3><table class="t"><tr><th>atom pair giving the strongest link</th><th class="num">share of linked frames</th><th class="num">mean log₁₀ ε then</th></tr>` +
+      p.atoms.map((x) => `<tr><td>${esc(lmAtom(x[0]))} – ${esc(lmAtom(x[1]))}</td><td class="num">${pct(x[2])}</td><td class="num">${num(x[3])}</td></tr>`).join("") +
+      `</table><p class="small muted">${p.atoms.length < 3 ? "" : "Top three atom pairs. "}Linked in ${pct(p.linked)} of frames; on the best path in ${pct(p.path)}.</p>`;
+  }
+  // lists: strong links the path rarely takes, and weak links it relies on
+  const name = (p) => `${esc(resLabel(p.a))} – ${esc(resLabel(p.b))}`;
+  const nonCov = lm.pairs.filter((p) => p.types.c < 0.5);
+  const spare = nonCov.filter((p) => p.linked >= 0.5 && p.path < 0.05).sort((x, y) => y.mean - x.mean).slice(0, 6);
+  const relied = nonCov.filter((p) => p.path >= 0.2).sort((x, y) => x.mean - y.mean).slice(0, 6);
+  const li = (p) => `<tr><td>${name(p)}</td><td class="num">${num(p.mean)}</td><td class="num">${pct(p.path)}</td></tr>`;
+  const head = `<tr><th>pair</th><th class="num">mean log₁₀ ε</th><th class="num">on path</th></tr>`;
+  lists.innerHTML =
+    `<h3>Strong links the best path rarely takes</h3><p class="small muted">Linked in at least half the frames, on the best path in under 5%, strongest first; covalent pairs left out.</p>` +
+    (spare.length ? `<table class="t">${head}${spare.map(li).join("")}</table>` : `<p class="hint">None.</p>`) +
+    `<h3>Weak links the best path relies on</h3><p class="small muted">On the best path in at least 20% of frames, weakest first; covalent pairs left out.</p>` +
+    (relied.length ? `<table class="t">${head}${relied.map(li).join("")}</table>` : `<p class="hint">None.</p>`);
+  const bits = [`Over ${lm.n} frames; ${n} residues, ${lm.pairs.length} linked pairs.`,
+    `Edges follow pathcore exactly (covalent ε ${lm.params.epsc}; H-bonds from VMD's measure hbonds ${S.state.run.params.hcut ?? 3} Å / ${S.state.run.params.hang ?? 30}°; through-space up to ${lm.params.tscut} Å; atoms within |DA|/2 + ${lm.params.procut} Å of the D–A midpoint), recomputed from the trajectory; all ${lm.check.steps} best-path steps match them.`,
+    `"Mean log₁₀ ε" is over the frames in which the pair is linked at all (geometric-mean ε).`];
+  if (lm.ci_note) bits.push(`No intervals: ${lm.ci_note}`);
+  else bits.push(`95% intervals in the tooltip: circular moving-block bootstrap over ${lm.block_ns} ns blocks, ${lm.n_boot} resamples.`);
+  bits.push("A strong link the path does not take is a possible alternative route; whether opening or closing it changes T_DA needs the knockout scan or a mutant run.");
   note.textContent = bits.join(" ");
 }
 
