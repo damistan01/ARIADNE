@@ -22,6 +22,7 @@ from array import array
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
+from .labels import residue_label
 from .parse import AtomInfo, read_pruned_pdb
 
 __all__ = [
@@ -283,6 +284,7 @@ def route_drivers(
     path_residues: Iterable[str],
     min_frames: int = 5,
     top: int = 12,
+    aliases: dict[str, str] | None = None,
 ) -> dict:
     """Rank distances by how well they separate one route from the others.
 
@@ -300,7 +302,7 @@ def route_drivers(
                 "bond_type": bond,
                 "a": a,
                 "b": b,
-                "label": f"{_short(scene, a)} – {_short(scene, b)}",
+                "label": f"{_short(scene, a, aliases)} – {_short(scene, b, aliases)}",
                 "_ia": scene.index[a],
                 "_ib": scene.index[b],
             })
@@ -315,7 +317,7 @@ def route_drivers(
                 "kind": "residue_pair",
                 "a": ra,
                 "b": rb,
-                "label": f"{_res_label(scene, ra)} ↔ {_res_label(scene, rb)} (closest)",
+                "label": f"{_res_label(scene, ra, aliases)} ↔ {_res_label(scene, rb, aliases)} (closest)",
                 "_ra": heavy_a,
                 "_rb": heavy_b,
             })
@@ -410,11 +412,11 @@ def route_drivers(
     }
 
 
-def _short(scene: Scene, key: str) -> str:
+def _short(scene: Scene, key: str, aliases: dict[str, str] | None) -> str:
     atom = scene.atoms[scene.index[key]]
-    return f"{atom.resname}{atom.resid}:{atom.atom_name}"
+    return f"{residue_label(atom.resname, atom.resid, aliases or {})} {atom.atom_name}"
 
 
-def _res_label(scene: Scene, rkey: str) -> str:
+def _res_label(scene: Scene, rkey: str, aliases: dict[str, str] | None) -> str:
     first = scene.atoms[scene.residues[rkey][0]]
-    return f"{first.resname}{first.resid}"
+    return residue_label(first.resname, first.resid, aliases or {})
