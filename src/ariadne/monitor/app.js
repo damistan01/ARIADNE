@@ -622,7 +622,7 @@ function visibleResidues(rows) {
 
 function layout(keep) {
   const st = S.state;
-  const W = Math.max(600, $("graph").clientWidth || 800);
+  const W = Math.max(600, $("graph").parentNode.clientWidth || 800);
   const atomsByRes = new Map();
   st.atoms.forEach((a, id) => {
     const k = `${a[4]}:${a[2]}`;
@@ -692,8 +692,14 @@ function edgeGeom(L, e, bend) {
   }
   const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
   const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1;
+  // edges between atoms on one row bend more, so they do not run over the atoms
+  // between them (upwards, away from the atom names; parallel edges keep their side)
+  if (S.level === "atom" && Math.abs(dy) < 4) {
+    const up = dx > 0 ? -1 : 1;
+    bend = (bend < 0 ? -up : up) * (Math.abs(bend) < 1 ? 1.6 : Math.abs(bend) + 1.2);
+  }
   const off = bend * Math.min(40, len / 5);
-  return { p, q, c: { x: mx - dy / len * off, y: my + dx / len * off } };
+  return { p, q, c:{ x: mx - dy / len * off, y: my + dx / len * off } };
 }
 
 function edgePath(L, e, bend) {
@@ -805,7 +811,14 @@ function renderGraph() {
   const vis = visibleResidues(rows);
   const L = layout(vis.keep);
   svg.setAttribute("viewBox", `0 0 ${L.W} ${L.H}`);
-  svg.style.height = Math.min(620, Math.max(220, svg.clientWidth * L.H / L.W)) + "px";
+  // A drawing that would shrink below 85 % is shown at full size in a
+  // scrolling box instead, so that labels and numbers stay readable.
+  const wrap = svg.parentNode, avail = wrap.clientWidth || L.W;
+  const fitH = Math.min(620, Math.max(220, avail * L.H / L.W));
+  const fits = Math.min(avail / L.W, fitH / L.H) >= 0.85;
+  wrap.classList.toggle("graphscroll", !fits);
+  svg.style.width = fits ? "" : L.W + "px";
+  svg.style.height = (fits ? fitH : L.H) + "px";
   const defs = el("defs", {}, svg);
   const agg = aggregate(rows, S.level, S.weight);
   const ink = "#1d1d1f";
@@ -954,6 +967,8 @@ function renderGraph() {
       hit.addEventListener("click", () => setHighlight(key));
       if (!costed) return;
       const off = w / 2 + 9;
+      // residue level: numbers on near-horizontal edges go below, clear of the residue names above the boxes
+      if (residue && mid.n.y < -0.7) { mid.n.x = -mid.n.x; mid.n.y = -mid.n.y; }
       if (s.weakest) {
         badges.push({ ax: mid.m.x + mid.n.x * w / 2, ay: mid.m.y + mid.n.y * w / 2,
           x: mid.m.x + mid.n.x * (off + 14), y: mid.m.y + mid.n.y * (off + 14), s });
@@ -1003,6 +1018,7 @@ function renderGraph() {
       `bottleneck${bd.inside ? " (inside)" : ""}: log₁₀ ε ${num(s.c)} · ${s.share == null ? "–" : (100 * s.share).toFixed(0) + "%"}`);
     g.addEventListener("mousemove", (evt) => showTip(evt, stepTip({ ...s, weakest: true }, fp)));
     g.addEventListener("mouseleave", hideTip);
+    g.setAttribute("data-step", s.k);
     g.style.cursor = "pointer";
     g.addEventListener("click", () => setHighlight(`${s.a}>${s.b}`));
   }
@@ -1016,7 +1032,27 @@ function renderGraph() {
       (pathOnly ? " · only this path shown" : ` · on top of all ${rows.length} shown frame(s) in grey`);
   }
   $("filterinfo").textContent = info + (super_ || !pathOnly ? filterText() : "") +
-    (vis.hidden && (super_ || !pathOnly) ? ` · ${vis.hidden} residue(s) on fewer than ${pct(GRAPH_MIN_SHARE)} of these paths not drawn` : "");
+    (vis.hidden && (super_ || !pathOnly) ? ` · ${vis.hidden} residue(s) on fewer than ${pct(GRAPH_MIN_SHARE)} of these paths not drawn` : "") +
+    (fits ? "" : " · large graph, drawn at full size: scroll to see all of it");
+  // bring the selected frame's path into view once per selection, level and mode, if it is off screen
+  const scrollKey = `${S.selected}|${S.level}|${S.mode}`;
+  if (!fits && S.graphScrolledFor !== scrollKey) {
+    S.graphScrolledFor = scrollKey;
+    const pts = (fp ? [...fp.nodes] : []).map((n) => nodePoint(L, n)).filter(Boolean);
+    if (!pts.length) pts.push({ x: L.W / 2, y: L.H / 2 });
+    const x0 = Math.min(...pts.map((q) => q.x)), x1 = Math.max(...pts.map((q) => q.x));
+    const y0 = Math.min(...pts.map((q) => q.y)), y1 = Math.max(...pts.map((q) => q.y));
+    const seen = x0 >= wrap.scrollLeft && x1 <= wrap.scrollLeft + wrap.clientWidth &&
+      y0 >= wrap.scrollTop && y1 <= wrap.scrollTop + wrap.clientHeight;
+    if (!seen) {
+      // a path wider or taller than the box: centre on its bottleneck, if it has one
+      const bd = badges[0];
+      const cx = x1 - x0 > wrap.clientWidth && bd ? bd.ax : (x0 + x1) / 2;
+      const cy = y1 - y0 > wrap.clientHeight && bd ? bd.ay : (y0 + y1) / 2;
+      wrap.scrollLeft = Math.max(0, cx - wrap.clientWidth / 2);
+      wrap.scrollTop = Math.max(0, cy - wrap.clientHeight / 2);
+    }
+  }
   renderGraphLegend(super_, costed, superCosts, fp);
 }
 
