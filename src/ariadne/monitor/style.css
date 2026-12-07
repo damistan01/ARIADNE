@@ -82,3 +82,7 @@ svg text { font-family: inherit; }
 .axis text { font-size: 10.5px; fill: var(--muted); }
 .axis line, .axis path { stroke: #cfccc5; }
 @media (max-width: 1000px) { main { grid-template-columns: 1fr; } .drivers { grid-template-columns: 1fr; } }
+/* ladder */
+#ladder { width: 100%; height: 300px; display: block; }
+.ladder-summary { font-size: 12.5px; line-height: 1.6; min-height: 20px; font-variant-numeric: tabular-nums; }
+.ladder-summary .lk { color: var(--muted); }
