@@ -106,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "monitor":
         from . import monitor as monitor_module
         return monitor_module.main(argv[1:])
+    if argv and argv[0] == "compare":
+        from . import compare as compare_module
+        return compare_module.main(argv[1:])
     if argv and argv[0] == "coords":
         from . import coords as coords_module
         return coords_module.main(argv[1:])

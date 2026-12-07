@@ -361,6 +361,7 @@ Other subcommands:
 | `ariadne monitor OUTDIR --export report.html --compact` | the same, keeping only the route-driver data the page shows; for runs with many routes this cuts the file several-fold (92 MB to 11 MB on a 1,000-frame, 226-route run) |
 | `ariadne monitor OUTDIR --alias HD2=His --alias FE1=Fe` | show residue names your own way on the page (display only; see [Live monitor](#live-monitor)) |
 | `ariadne monitor OUTDIR --block-ns 10` | bootstrap block length for the page's 95% intervals (default 5 ns) |
+| `ariadne compare WT_OUT MUT_OUT --export compare.html` | compare two finished runs, the second against the first ([Comparing two runs](#comparing-two-runs)) |
 | `ariadne coords OUTDIR` | store per-frame coordinates for a run made without them |
 
 Exit codes: 0 success, 1 usage or config error, 2 preflight failure,
@@ -590,6 +591,64 @@ progress bar and the live-run hints are left out, and the page starts on the
 most frequent route's frame closest to the geometric mean. `#bottlenecks`,
 `#statistics` and the other tab names can be added to the file's address to
 open it on that tab.
+
+---
+
+## Comparing two runs
+
+When you have run the same donor and acceptor in two systems, for example a
+wild type and a mutant, `ariadne compare` puts them side by side in one
+self-contained page:
+
+```bash
+ariadne compare pathways_WT/ pathways_Y143F/ --names WT Y143F \
+    --alias HD2=His --alias HM1=heme --export compare.html
+```
+
+The first run is the reference: every ratio is second/first and every
+difference is second minus first. The page opens with four answers:
+
+- the ratio of ⟨T_DA²⟩, which is what a Pathways rate follows;
+- the ratio of geometric means, the coupling of a typical frame;
+- how many residues change how often they are on the best path (rerouting);
+- the change in coherence ⟨T_DA⟩²/⟨T_DA²⟩, that is whether a few strong
+  frames carry the coupling.
+
+Below these are:
+
+- every difference with its interval;
+- the two coupling distributions;
+- residue occupancy;
+- coupling against donor–acceptor distance;
+- worst steps and the decay budget;
+- how many independent samples each trajectory holds;
+- a methods paragraph to copy, and both runs' provenance.
+
+How the numbers are made:
+
+- **Same calculation, or it stops.** Both runs must have finished with a path in every
+  frame, at even spacing, and with identical Pathways parameters. Otherwise
+  the command stops and says what differs.
+- **Intervals.** Each run is resampled on its own with a circular moving-block
+  bootstrap (4,000 resamples, fixed seeds). The intervals are repeated at
+  several block lengths: `--block-ns` (default 5) and `--check-blocks-ns`
+  (default 2,10). A chip on each row says whether its interval excludes no
+  change at each length. When the run reports warn that the standard error
+  still rises beyond the main blocks, trust the longest blocks.
+- **Residues and worst steps.** A residue (or a worst step) is tested when it is
+  on the best path (or is the worst step) in at least 10% of the frames of
+  either run. Its p-value is Holm-corrected over the family. Residues are
+  matched by segment and number, so a mutated residue keeps one row, shown
+  as `Tyr143 / Phe143`.
+- **Distance.** "At equal distance" is the group term of a least-squares fit of
+  log₁₀ T_DA on donor–acceptor distance with one slope for both runs. This
+  part, and the step costs, need stored coordinates (`ariadne coords`) for
+  every frame.
+- **What the intervals cover.** They describe sampling within each trajectory. With one
+  trajectory per system they cannot show how much an independent replica
+  would differ.
+
+`--json numbers.json` also writes every number on the page.
 
 ---
 
