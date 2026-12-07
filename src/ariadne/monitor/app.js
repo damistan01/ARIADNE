@@ -1752,7 +1752,8 @@ function setTab(name) {
     b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false");
   });
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.dataset.pane === name));
-  if (history.replaceState) history.replaceState(null, "", "#" + name);
+  // a sandboxed viewer may refuse history changes; the tab still switches
+  try { if (location.hash.slice(1) !== name) history.replaceState(null, "", "#" + name); } catch (e) { /* ignore */ }
   hideTip();
   renderPane();
   if (name === "explorer" && S.state) {
@@ -1823,6 +1824,7 @@ function wire() {
   });
   let t = null;
   window.addEventListener("resize", () => { clearTimeout(t); t = setTimeout(renderAll, 120); });
+  window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (PANES[h] && h !== S.tab) setTab(h); });
 }
 
 /** First frame to show: once the run is complete, the frame of the most
