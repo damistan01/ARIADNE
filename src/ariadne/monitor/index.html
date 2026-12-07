@@ -77,6 +77,7 @@
           <div class="seg" id="level">
             <button data-v="atom" class="on">Atoms</button><button data-v="residue">Residues</button>
           </div>
+          <label id="pathonly-wrap" title="Selected frame: hide residues and atoms its best path does not visit (everything keeps its place)"><input type="checkbox" id="pathonly" checked> only this path</label>
           <label title="Superimposed: count every frame equally, or weight each frame by T_DA², its share of the rate">weight
             <select id="weight"><option value="frames">frames</option><option value="t2">T_DA²</option></select>
           </label>
@@ -159,6 +160,32 @@
         <div class="hint">Share of frames whose best path passes through each residue (shown from 30%; donor and acceptor left out). The shaded band marks 90% and above, a chokepoint.</div>
       </div>
       <div id="choke"></div>
+    </section>
+    <section class="card wide" id="nodes-card">
+      <div class="cardhead">
+        <h2>Residues and atoms on the paths</h2>
+        <div class="hint">How often each residue or atom is on the best path, how much of the rate those frames carry, and how often it sits at the frame's weakest step. Whole run, with 95% block-bootstrap intervals.</div>
+        <div class="controls">
+          <div class="seg" id="nodes-level"><button data-v="res" class="on">Residues</button><button data-v="atom">Atoms</button></div>
+          <label>sort by <select id="nodes-sort">
+            <option value="use_t2">share of T_DA²</option><option value="use">on path</option>
+            <option value="bottleneck">at weakest step</option><option value="delta">Δ log₁₀ T_DA</option>
+            <option value="worst">weakest step when used</option></select></label>
+        </div>
+      </div>
+      <div id="nodes" class="scroll"></div>
+      <div id="nodes-note" class="small muted"></div>
+    </section>
+    <section class="card wide" id="linkmap-card">
+      <div class="cardhead">
+        <h2>Residue link map</h2>
+        <div class="hint">For every pair of residues on any best path: the strongest single edge of pathcore's graph between them in each frame, whether or not the best path used it. Above the diagonal: how strong it typically is. Below: how often the best path steps directly between the two. Hover a cell for details, click it for the atom pairs.</div>
+      </div>
+      <div class="linkmap">
+        <div class="lm-plot"><svg id="linkmap"></svg><div class="legend" id="linkmap-legend"></div></div>
+        <div class="lm-side"><div id="linkmap-detail"></div><div id="linkmap-lists"></div></div>
+      </div>
+      <div id="linkmap-note" class="small muted"></div>
     </section>
   </div>
 
