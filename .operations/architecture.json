@@ -1,0 +1,373 @@
+{
+  "schemaVersion": 1,
+  "summary": "Stdlib-only Python 3.11+ orchestrator (Linux/WSL2) that splits AMBER NetCDF-3 MD trajectories into chunks, drives unmodified VMD Pathways 1.4 (pathcore) workers in parallel, streams live couplings/paths CSVs and 3D scene coordinates, computes step-cost bottlenecks, linkmaps, and block-bootstrap run comparisons, and serves an interactive NGL 3D monitor bridged to live VMD.",
+  "subsystems": [
+    {
+      "id": "inputs-and-plan",
+      "title": "Preflight & Chunk Planning",
+      "order": 0,
+      "summary": "Validates Pathways parameters, parses AMBER NetCDF-3 headers with stdlib structs, and partitions frames into resumable chunks."
+    },
+    {
+      "id": "vmd-execution",
+      "title": "Parallel VMD Worker Execution",
+      "order": 1,
+      "summary": "Supervises headless VMD Pathways 1.4 (pathcore) chunk workers and extracts fixed-scene binary 3D coordinates."
+    },
+    {
+      "id": "aggregation-and-analysis",
+      "title": "Live Aggregation & Statistics",
+      "order": 2,
+      "summary": "Ingests worker TSVs live into CSV/JSON artifacts and computes step costs, bottleneck CIs, linkmaps, and A-vs-B bootstrap comparisons."
+    },
+    {
+      "id": "visualization-and-export",
+      "title": "Browser Monitor & VMD Bridge",
+      "order": 3,
+      "summary": "Serves the live pathway graph, decay ladder, NGL 3D viewer, offline HTML export, and synchronized live VMD remote window."
+    }
+  ],
+  "stages": [
+    {
+      "id": "cli-preflight",
+      "subsystemId": "inputs-and-plan",
+      "title": "CLI & Input Preflight",
+      "kind": "input",
+      "role": "Parses command-line flags and Pathways parameter files, verifying donor/acceptor selections and AMBER input paths before spawning workers.",
+      "inputs": [
+        "pathways.in donor, acceptor, and pruning parameters",
+        "AMBER topology (.prmtop/.parm7) and trajectory (.nc) paths"
+      ],
+      "transform": "Validates required config keys, checks VMD/plugin availability, and prepares deterministic run metadata and output directories.",
+      "outputs": [
+        "Validated run configuration object",
+        "Preflighted topology and trajectory handles"
+      ],
+      "sourceFiles": [
+        "src/ariadne/cli.py",
+        "src/ariadne/config.py",
+        "tutorial/pathways.in"
+      ]
+    },
+    {
+      "id": "ncmeta-planner",
+      "subsystemId": "inputs-and-plan",
+      "title": "NetCDF Meta & Planner",
+      "kind": "compute",
+      "role": "Reads AMBER NetCDF-3 trajectory metadata without external libraries and divides frame ranges into balanced, checkpoint-resumable chunks.",
+      "inputs": [
+        "AMBER NetCDF-3 binary header",
+        "Existing checkpoint state when resuming a run"
+      ],
+      "transform": "Decodes frame count, atom count, and simulation timestamps via struct parsing, skips completed frames on resume, and partitions remaining ranges.",
+      "outputs": [
+        "TrajectoryMeta (n_frames, n_atoms, times)",
+        "Balanced chunk execution plan"
+      ],
+      "sourceFiles": [
+        "src/ariadne/ncmeta.py",
+        "src/ariadne/plan.py",
+        "src/ariadne/checkpoint.py"
+      ]
+    },
+    {
+      "id": "vmd-runner",
+      "subsystemId": "vmd-execution",
+      "title": "Parallel Worker Supervisor",
+      "kind": "service",
+      "role": "Manages concurrent headless VMD subprocesses across planned frame chunks with clean cancellation, failure tracking, and exit-code aggregation.",
+      "inputs": [
+        "Chunk execution plan and worker count",
+        "Validated Pathways config and Tcl worker script"
+      ],
+      "transform": "Launches one VMD process per chunk, monitors process health and logs, and signals completion or failure back to the CLI orchestrator.",
+      "outputs": [
+        "Per-chunk worker process streams and exit statuses"
+      ],
+      "sourceFiles": [
+        "src/ariadne/runner.py"
+      ]
+    },
+    {
+      "id": "pathways-worker",
+      "subsystemId": "vmd-execution",
+      "title": "VMD Pathways 1.4 Worker",
+      "kind": "external",
+      "role": "Runs unmodified bond perception, H-bond detection, pruning, and compiled pathcore search inside VMD so outputs match GUI runs to 1e-12.",
+      "inputs": [
+        "AMBER topology/trajectory frame slice",
+        "Pathways 1.4 parameters and donor/acceptor selections"
+      ],
+      "transform": "Executes worker.tcl against unmodified Pathways 1.4 and pathcore, then parses coupling T_DA, path atoms, and step details from worker TSV output.",
+      "outputs": [
+        "Incremental chunk frames.tsv records",
+        "Parsed coupling and pathway step structs"
+      ],
+      "sourceFiles": [
+        "src/ariadne/worker.tcl",
+        "src/ariadne/parse.py"
+      ]
+    },
+    {
+      "id": "coords-extractor",
+      "subsystemId": "vmd-execution",
+      "title": "Scene Coordinate Extractor",
+      "kind": "compute",
+      "role": "Builds or backfills the fixed-order 3D scene PDB and per-frame float32 coordinate binaries powering NGL playback and route-switch geometry.",
+      "inputs": [
+        "Computed path atoms and AMBER trajectory frames",
+        "Optional existing coords/scene.pdb"
+      ],
+      "transform": "Extracts heavy-atom shell or pruned subsystem via headless VMD, writes little-endian float32 x/y/z files, and matches atoms by segid:resid:name.",
+      "outputs": [
+        "coords/scene.pdb and coords/fNNNNNN.f32 files",
+        "Superposed route-switch inter-residue distances"
+      ],
+      "sourceFiles": [
+        "src/ariadne/coords.py",
+        "src/ariadne/coords.tcl",
+        "src/ariadne/geometry.py"
+      ]
+    },
+    {
+      "id": "live-collector",
+      "subsystemId": "aggregation-and-analysis",
+      "title": "Live Frame Collector",
+      "kind": "compute",
+      "role": "Incrementally ingests finished frames from active chunk TSV files so durable outputs and dashboards stay live during long MD runs.",
+      "inputs": [
+        "Growing per-chunk frames.tsv logs",
+        "Trajectory metadata and chunk plan"
+      ],
+      "transform": "Parses only newly appended frame lines, merges completed records in frame order, and atomically refreshes CSV, summary, and progress files.",
+      "outputs": [
+        "Updated couplings.csv, paths.csv, and summary.txt",
+        "Live progress.json run snapshot"
+      ],
+      "sourceFiles": [
+        "src/ariadne/live.py",
+        "src/ariadne/writer.py",
+        "src/ariadne/pathsio.py"
+      ]
+    },
+    {
+      "id": "run-artifact-store",
+      "subsystemId": "aggregation-and-analysis",
+      "title": "Run Directory Store",
+      "kind": "store",
+      "role": "Holds self-describing run outputs, provenance manifests, checkpoints, and optional 3D coordinate binaries readable offline or after git resume.",
+      "inputs": [
+        "Flushed couplings/paths CSVs and summary statistics",
+        "run.json provenance and coords/ binary store"
+      ],
+      "transform": "Preserves exact input hashes, plugin/config versions, per-frame tables, and checkpoint state decoupled from VMD.",
+      "outputs": [
+        "couplings.csv, paths.csv, summary.txt, run.json",
+        "Resumable checkpoint and coords/ scene files"
+      ],
+      "sourceFiles": [
+        "src/ariadne/writer.py",
+        "src/ariadne/checkpoint.py"
+      ]
+    },
+    {
+      "id": "pathway-analytics",
+      "subsystemId": "aggregation-and-analysis",
+      "title": "Step-Cost & Node Analytics",
+      "kind": "compute",
+      "role": "Derives route signatures, per-step coupling penalties, decay ladders, and bottleneck residue/atom statistics with block-bootstrap intervals.",
+      "inputs": [
+        "Run directory couplings.csv, paths.csv, and progress.json",
+        "Optional residue alias mappings"
+      ],
+      "transform": "Stores 6-decimal log10(eps) step costs, clusters route signatures, formats readable residue labels, and estimates moving-block bootstrap CIs.",
+      "outputs": [
+        "Dashboard state JSON with graph and ladder costs",
+        "Bottlenecks tab per-residue and per-atom CIs"
+      ],
+      "sourceFiles": [
+        "src/ariadne/analysis.py",
+        "src/ariadne/stepcost.py",
+        "src/ariadne/nodestats.py",
+        "src/ariadne/runstats.py",
+        "src/ariadne/labels.py"
+      ]
+    },
+    {
+      "id": "linkmap-and-compare",
+      "subsystemId": "aggregation-and-analysis",
+      "title": "Linkmap & Run Compare",
+      "kind": "compute",
+      "role": "Measures alternative off-path coupling strength per residue pair (linkmap) and compares variant vs reference runs with formal bootstrap tests.",
+      "inputs": [
+        "Finished run directory (or pair A reference / B variant)",
+        "AMBER trajectory and pathcore graph parameters"
+      ],
+      "transform": "Extracts strongest pathcore edge per path-residue pair across frames; runs seeded circular moving-block bootstraps with Holm family correction for A-vs-B.",
+      "outputs": [
+        "Residue-pair linkmap strength summaries",
+        "Holm-corrected comparison report JSON"
+      ],
+      "sourceFiles": [
+        "src/ariadne/linkmap.py",
+        "src/ariadne/linkmap.tcl",
+        "src/ariadne/compare.py"
+      ]
+    },
+    {
+      "id": "monitor-server",
+      "subsystemId": "visualization-and-export",
+      "title": "Monitor Server & Exporter",
+      "kind": "service",
+      "role": "Lightweight stdlib HTTP server bound to 127.0.0.1 serving live run state, compare reports, and offline self-contained HTML exports.",
+      "inputs": [
+        "Computed dashboard state and linkmap/compare JSON",
+        "On-demand coords/ binary slices and browser requests"
+      ],
+      "transform": "Reads run artifacts on demand without holding stale state, serves static monitor assets, or inlines data and a reduced 3D scene for --export report.html.",
+      "outputs": [
+        "HTTP JSON APIs for live monitor and compare pages",
+        "Self-contained offline report.html bundle"
+      ],
+      "sourceFiles": [
+        "src/ariadne/monitor.py",
+        "src/ariadne/viewconfig.py"
+      ]
+    },
+    {
+      "id": "web-dashboard",
+      "subsystemId": "visualization-and-export",
+      "title": "Browser Dashboard & NGL 3D",
+      "kind": "ui",
+      "role": "Interactive inspection surface synchronizing pathway graph, decay-ladder staircase, Bottlenecks statistics, compare report, and NGL 3D scene.",
+      "inputs": [
+        "Monitor JSON state and comparison report payloads",
+        "Per-frame float32 scene coordinates"
+      ],
+      "transform": "Highlights selected residues/steps across graph, ladder, and 3D views with shared colour encoding, scrolling layout, and path-only toggles.",
+      "outputs": [
+        "Frame selection and VMD sync requests",
+        "Interactive visual exploration of routes & bottlenecks"
+      ],
+      "sourceFiles": [
+        "src/ariadne/monitor/index.html",
+        "src/ariadne/monitor/app.js",
+        "src/ariadne/monitor/compare.html",
+        "src/ariadne/monitor/compare.js"
+      ]
+    },
+    {
+      "id": "vmd-live-bridge",
+      "subsystemId": "visualization-and-export",
+      "title": "Live VMD Remote Bridge",
+      "kind": "external",
+      "role": "Launches an interactive VMD window via `ariadne view --listen` and tracks the frame currently selected in the browser dashboard.",
+      "inputs": [
+        "Selected frame index from browser dashboard",
+        "Run directory, topology, and trajectory paths"
+      ],
+      "transform": "Windows a bounded MAX_FRAMES slice around the requested frame, opens a localhost TCP socket, and sends `goto FRAME` commands (relaunching if outside window).",
+      "outputs": [
+        "Synchronized 3D interactive VMD viewport"
+      ],
+      "sourceFiles": [
+        "src/ariadne/vmdbridge.py",
+        "src/ariadne/view.py",
+        "src/ariadne/view.tcl"
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "f-cli-plan",
+      "fromStageId": "cli-preflight",
+      "toStageId": "ncmeta-planner",
+      "label": "Validated run config",
+      "payload": "Parameters, topology/trajectory paths, and resume flags."
+    },
+    {
+      "id": "f-plan-runner",
+      "fromStageId": "ncmeta-planner",
+      "toStageId": "vmd-runner",
+      "label": "Chunk frame ranges",
+      "payload": "Balanced frame intervals skipping already-checkpointed frames."
+    },
+    {
+      "id": "f-runner-worker",
+      "fromStageId": "vmd-runner",
+      "toStageId": "pathways-worker",
+      "label": "Chunk worker invocation",
+      "payload": "Per-chunk headless VMD launch with worker.tcl and Pathways parameters."
+    },
+    {
+      "id": "f-worker-collector",
+      "fromStageId": "pathways-worker",
+      "toStageId": "live-collector",
+      "label": "Incremental frames.tsv",
+      "payload": "Appended per-frame coupling T_DA and pathway step lines."
+    },
+    {
+      "id": "f-collector-store",
+      "fromStageId": "live-collector",
+      "toStageId": "run-artifact-store",
+      "label": "Durable CSV & progress",
+      "payload": "Atomic refreshes of couplings.csv, paths.csv, summary.txt, and progress.json."
+    },
+    {
+      "id": "f-store-coords",
+      "fromStageId": "run-artifact-store",
+      "toStageId": "coords-extractor",
+      "label": "Path atom lists",
+      "payload": "Residues/atoms visited across paths defining the 3D scene shell."
+    },
+    {
+      "id": "f-coords-store",
+      "fromStageId": "coords-extractor",
+      "toStageId": "run-artifact-store",
+      "label": "Fixed-order 3D coords",
+      "payload": "coords/scene.pdb and float32 fNNNNNN.f32 per-frame coordinate binaries."
+    },
+    {
+      "id": "f-store-analytics",
+      "fromStageId": "run-artifact-store",
+      "toStageId": "pathway-analytics",
+      "label": "Couplings & path tables",
+      "payload": "Stored per-frame couplings, steps, and metadata for cost and CI analysis."
+    },
+    {
+      "id": "f-store-linkmap",
+      "fromStageId": "run-artifact-store",
+      "toStageId": "linkmap-and-compare",
+      "label": "Finished run series",
+      "payload": "Evenly spaced run outputs (single or A/B pair) for linkmaps and bootstraps."
+    },
+    {
+      "id": "f-analytics-server",
+      "fromStageId": "pathway-analytics",
+      "toStageId": "monitor-server",
+      "label": "Graph & bottleneck state",
+      "payload": "Serialized route signatures, step costs, decay ladder, and bootstrap CIs."
+    },
+    {
+      "id": "f-linkmap-server",
+      "fromStageId": "linkmap-and-compare",
+      "toStageId": "monitor-server",
+      "label": "Compare & linkmap JSON",
+      "payload": "Strongest edge stats and Holm-corrected A-vs-B comparison tables."
+    },
+    {
+      "id": "f-server-ui",
+      "fromStageId": "monitor-server",
+      "toStageId": "web-dashboard",
+      "label": "Dashboard state & 3D",
+      "payload": "Live JSON state, comparison views, and binary coordinate payloads."
+    },
+    {
+      "id": "f-ui-bridge",
+      "fromStageId": "web-dashboard",
+      "toStageId": "vmd-live-bridge",
+      "label": "Selected frame goto",
+      "payload": "Remote TCP goto FRAME command synced with the browser timeline."
+    }
+  ]
+}

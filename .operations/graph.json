@@ -1,0 +1,266 @@
+{
+  "schemaVersion": 1,
+  "title": "ARIADNE",
+  "objective": "Automate parallel VMD electron-transfer analysis over MD trajectories.",
+  "fields": [
+    {
+      "slug": "trajectory-execution",
+      "title": "Trajectory & VMD Runner",
+      "summary": "CLI preflight, stdlib NetCDF-3 reader, chunk planning, and VMD workers."
+    },
+    {
+      "slug": "provenance-and-coords",
+      "title": "Artifacts & 3D Geometry",
+      "summary": "Checkpointed outputs, live TSV ingestion, scene PDBs, and distance geometry."
+    },
+    {
+      "slug": "pathway-statistics",
+      "title": "Step Costs & Statistics",
+      "summary": "6-decimal step costs, bottleneck CIs, linkmaps, and A-vs-B run comparison."
+    },
+    {
+      "slug": "interactive-inspection",
+      "title": "Monitor & Compare UI",
+      "summary": "Browser dashboard, pathway graph, decay ladder, NGL 3D, and VMD live bridge."
+    }
+  ],
+  "checkpoints": [
+    {
+      "slug": "cp1-core-batch",
+      "title": "Headless Batch Core",
+      "order": 1,
+      "status": "complete"
+    },
+    {
+      "slug": "cp2-live-and-3d",
+      "title": "Live Ingest & 3D Coords",
+      "order": 2,
+      "status": "complete"
+    },
+    {
+      "slug": "cp3-stats-and-compare",
+      "title": "Bottlenecks & Compare",
+      "order": 3,
+      "status": "complete"
+    },
+    {
+      "slug": "cp4-hardening",
+      "title": "Cross-Run & UX Polish",
+      "order": 4,
+      "status": "planned"
+    }
+  ],
+  "tickets": [
+    {
+      "slug": "t1-ncmeta-and-planner",
+      "title": "Stdlib NetCDF-3 & planner",
+      "summary": "Parse AMBER NetCDF-3 headers with Python stdlib structs and split frames into balanced chunks with zero pip deps.",
+      "status": "complete",
+      "checkpoint": "cp1-core-batch",
+      "field": "trajectory-execution",
+      "dependsOn": [],
+      "acceptance": [
+        "ncmeta.py extracts frame count, atom count, and timestamps cleanly.",
+        "plan.py partitions frames evenly across configured worker count."
+      ]
+    },
+    {
+      "slug": "t2-parallel-vmd-runner",
+      "title": "Parallel Pathways 1.4 runner",
+      "summary": "Drive unmodified Linux VMD Pathways 1.4 (pathcore) across parallel workers and match single-frame GUI T_DA to 1e-12 relative.",
+      "status": "complete",
+      "checkpoint": "cp1-core-batch",
+      "field": "trajectory-execution",
+      "dependsOn": [
+        "t1-ncmeta-and-planner"
+      ],
+      "acceptance": [
+        "worker.tcl runs unmodified Pathways 1.4 and pathcore binaries.",
+        "Tutorial ten-frame run executes end to end from one command."
+      ]
+    },
+    {
+      "slug": "t3-checkpoint-and-provenance",
+      "title": "Checkpoints & run provenance",
+      "summary": "Write deterministic couplings.csv, paths.csv, summary.txt, and run.json metadata enabling resume after interruption.",
+      "status": "complete",
+      "checkpoint": "cp1-core-batch",
+      "field": "provenance-and-coords",
+      "dependsOn": [
+        "t2-parallel-vmd-runner"
+      ],
+      "acceptance": [
+        "Resume skips already-completed frames stored in checkpoint state.",
+        "run.json records exact parameters, paths, and run provenance."
+      ]
+    },
+    {
+      "slug": "t4-live-tsv-collector",
+      "title": "Incremental live collector",
+      "summary": "Poll active chunk frames.tsv files and atomically refresh durable CSVs and progress.json while workers execute.",
+      "status": "complete",
+      "checkpoint": "cp2-live-and-3d",
+      "field": "provenance-and-coords",
+      "dependsOn": [
+        "t3-checkpoint-and-provenance"
+      ],
+      "acceptance": [
+        "Collector parses only newly appended frames on each poll tick.",
+        "Dashboard reads live progress.json mid-run without stopping workers."
+      ]
+    },
+    {
+      "slug": "t5-coords-and-route-geometry",
+      "title": "3D coords & switch geometry",
+      "summary": "Extract fixed-order scene.pdb and float32 coordinate binaries via headless VMD and measure route-switch residue distances.",
+      "status": "complete",
+      "checkpoint": "cp2-live-and-3d",
+      "field": "provenance-and-coords",
+      "dependsOn": [
+        "t3-checkpoint-and-provenance"
+      ],
+      "acceptance": [
+        "Atoms are always matched by segid:resid:name across scene stores.",
+        "ariadne coords backfills missing .f32 frames for checkpointed git runs."
+      ]
+    },
+    {
+      "slug": "t6-monitor-server-and-export",
+      "title": "Localhost monitor & HTML export",
+      "summary": "Serve live run data on 127.0.0.1 over stdlib HTTP and export self-contained offline report.html bundles with inlined 3D scenes.",
+      "status": "complete",
+      "checkpoint": "cp2-live-and-3d",
+      "field": "interactive-inspection",
+      "dependsOn": [
+        "t4-live-tsv-collector",
+        "t5-coords-and-route-geometry"
+      ],
+      "acceptance": [
+        "monitor.py works identically on active, finished, and checkpointed runs.",
+        "--export report.html opens offline with embedded scene and tables."
+      ]
+    },
+    {
+      "slug": "t7-vmd-remote-bridge",
+      "title": "Live VMD socket bridge",
+      "summary": "Add 'Open in VMD' remote-control bridge launching ariadne view --listen with bounded frame windowing and goto FRAME sync.",
+      "status": "complete",
+      "checkpoint": "cp2-live-and-3d",
+      "field": "interactive-inspection",
+      "dependsOn": [
+        "t6-monitor-server-and-export"
+      ],
+      "acceptance": [
+        "Selection outside MAX_FRAMES relaunches VMD centred on the target frame.",
+        "Localhost TCP socket updates interactive VMD viewport cleanly."
+      ]
+    },
+    {
+      "slug": "t8-stepcost-and-decay-ladder",
+      "title": "Step costs & decay ladder",
+      "summary": "Compute 6-decimal log10(eps) step costs (stepcost.py), decay-ladder staircase, and unified highlight colour across graph, ladder, and 3D.",
+      "status": "complete",
+      "checkpoint": "cp3-stats-and-compare",
+      "field": "pathway-statistics",
+      "dependsOn": [
+        "t6-monitor-server-and-export"
+      ],
+      "acceptance": [
+        "stepcost.py retains 6 decimals of log10(eps) per pathway step.",
+        "Graph, decay ladder, and NGL 3D share one bottleneck highlight colour."
+      ]
+    },
+    {
+      "slug": "t9-bottlenecks-bootstrap-tab",
+      "title": "Bottlenecks bootstrap stats",
+      "summary": "Add per-residue and per-atom statistics with moving-block bootstrap confidence intervals in nodestats.py and the Bottlenecks tab.",
+      "status": "complete",
+      "checkpoint": "cp3-stats-and-compare",
+      "field": "pathway-statistics",
+      "dependsOn": [
+        "t8-stepcost-and-decay-ladder"
+      ],
+      "acceptance": [
+        "Bottlenecks tab reports occupancy and step-cost CIs across block lengths.",
+        "Non-standard residue labels keep readable spacing via labels.py."
+      ]
+    },
+    {
+      "slug": "t10-pathway-graph-ux-port",
+      "title": "Pathway graph cost layout",
+      "summary": "Support per-step cost badges, directional arrows, path-only toggle, same-row bends, and full-size scrolling for large graphs (PR #4/#5).",
+      "status": "complete",
+      "checkpoint": "cp3-stats-and-compare",
+      "field": "interactive-inspection",
+      "dependsOn": [
+        "t8-stepcost-and-decay-ladder"
+      ],
+      "acceptance": [
+        "Large graphs scroll at full size without overlapping edge labels and names.",
+        "Path-only toggle isolates active routes with bottleneck badges."
+      ]
+    },
+    {
+      "slug": "t11-ariadne-compare-subcommand",
+      "title": "Add ariadne compare reports",
+      "summary": "Compare variant run B against reference run A using independent seeded circular block bootstraps and Holm-corrected p-values.",
+      "status": "complete",
+      "checkpoint": "cp3-stats-and-compare",
+      "field": "pathway-statistics",
+      "dependsOn": [
+        "t9-bottlenecks-bootstrap-tab"
+      ],
+      "acceptance": [
+        "compare.py enforces matching donor, acceptor, and evenly spaced series.",
+        "compare.html renders B-A differences, ratios, and multi-block stability."
+      ]
+    },
+    {
+      "slug": "t12-ariadne-linkmap-subcommand",
+      "title": "Add ariadne linkmap edge scan",
+      "summary": "Compute strongest pathcore graph edge per pair of path residues per frame to distinguish redundant routes from true bottlenecks.",
+      "status": "complete",
+      "checkpoint": "cp3-stats-and-compare",
+      "field": "pathway-statistics",
+      "dependsOn": [
+        "t8-stepcost-and-decay-ladder"
+      ],
+      "acceptance": [
+        "linkmap.py/linkmap.tcl match pathcore heavy-atom node and edge definitions.",
+        "README documents ariadne linkmap usage and redundant-link interpretation."
+      ]
+    },
+    {
+      "slug": "t13-linkmap-compare-overlay",
+      "title": "Overlay linkmaps in compare UI",
+      "summary": "Surface per-pair linkmap deltas between wild-type and mutant runs directly inside the compare dashboard.",
+      "status": "planned",
+      "checkpoint": "cp4-hardening",
+      "field": "interactive-inspection",
+      "dependsOn": [
+        "t11-ariadne-compare-subcommand",
+        "t12-ariadne-linkmap-subcommand"
+      ],
+      "acceptance": [
+        "Side-by-side matrix highlights gained/lost redundant edges between runs.",
+        "Offline --export bundles include summarized linkmap deltas cleanly."
+      ]
+    },
+    {
+      "slug": "t14-tutorial-ci-regression-check",
+      "title": "Automate tutorial fixture checks",
+      "summary": "Add CI-friendly stdlib checks covering NetCDF parsing, stepcost precision, compare bootstraps, and linkmap outputs without needing VMD.",
+      "status": "planned",
+      "checkpoint": "cp4-hardening",
+      "field": "trajectory-execution",
+      "dependsOn": [
+        "t11-ariadne-compare-subcommand",
+        "t12-ariadne-linkmap-subcommand"
+      ],
+      "acceptance": [
+        "Automated check validates core analytics on checked-in synthetic fixtures.",
+        "Regression guards 6-decimal log10(eps) precision and Holm correction math."
+      ]
+    }
+  ]
+}
